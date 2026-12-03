@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-03
+
+- On macOS, current-user runs now apply only selected policies that Brave accepts at the Recommended level. All 13 Standard policies require a configuration profile. Exports target Stable by default. Use `-Channel Beta` or `-Channel Nightly` for those channels.
+
+- Undo now restores individual profile preferences changed by BraveDebloater and preserves later edits. Deleting a profile no longer prevents undo from restoring the other profiles and policies. For older backups, preview with `-RestoreLegacyProfileFiles` before opting into a whole-file restore that discards later edits.
+
+- On Linux, policy scans now follow Brave's filename order and warn when the scan is incomplete. On Linux and macOS, replacing a policy or profile file preserves its owner and permissions, including for read-only files. Elevated writes and restores check linked paths before changing files.
+
+- iOS and iPadOS exports now produce managed app configuration for Brave. Import the exported plist or JSON into your MDM.
+
+- Validated the manifest against Brave policy template `159.1.102.58`.
+
 - macOS `.mobileconfig` exports now set `PayloadScope` to `System`. Without it, macOS installed the profile for the current user only, in `/Library/Managed Preferences/<user>/com.brave.Browser.plist`. Brave applied the policies as Mandatory, but `-Doctor` reported no LocalMachine policies because it reads `/Library/Managed Preferences/com.brave.Browser.plist`. The export output and the `AutofillSettings` skip message now say the profile applies to every user. `-Doctor` also reports a user-level profile from an earlier export as `CurrentUser profile` and counts its values in the CurrentUser feature status. Reported by a macOS tester.
 
 ## 0.9.4 - 2026-11-27
