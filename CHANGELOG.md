@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-03
+
 - Undo now asks whether to keep or replace each differing profile when you restore a v0.9.4 or older backup in a terminal. Press Enter to keep your current settings. Before replacement, Undo saves a recovery copy and prints its path. The completion message reports skipped files. Scripts using `-RestoreLegacyProfileFiles` now need a writable backup folder to replace a file.
 
 ## 0.10.0 - 2026-12-03
