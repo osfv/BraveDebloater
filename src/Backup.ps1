@@ -10,9 +10,8 @@ function Assert-BackupRegistryPath {
 
     $allowedPaths = @(
         'Registry::HKEY_CURRENT_USER\Software\Policies\BraveSoftware\Brave',
-        'Registry::HKEY_LOCAL_MACHINE\Software\Policies\BraveSoftware\Brave',
-        'com.brave.Browser'
-    )
+        'Registry::HKEY_LOCAL_MACHINE\Software\Policies\BraveSoftware\Brave'
+    ) + @(Get-MacOSPolicyDomain)
 
     $isTargetUserPolicyPath = $false
     $targetUserSid = ''
@@ -29,7 +28,7 @@ function Assert-BackupRegistryPath {
         }
     }
 
-    $isDefaultFilePath = (Test-AllowedPolicyPathMatches -RegistryPath $RegistryPath -AllowedPolicyPath '/etc/brave/policies/managed/BraveDebloater.json') -or (Test-AllowedPolicyPathMatches -RegistryPath $RegistryPath -AllowedPolicyPath '/Library/Managed Preferences/com.brave.Browser.plist')
+    $isDefaultFilePath = (Test-AllowedPolicyPathMatches -RegistryPath $RegistryPath -AllowedPolicyPath '/etc/brave/policies/managed/BraveDebloater.json') -or (Test-DefaultMacOSPolicyPath -Path $RegistryPath)
     if (-not $isTargetUserPolicyPath -and $allowedPaths -notcontains $RegistryPath -and -not $isDefaultFilePath -and -not (Test-AllowedPolicyPathMatches -RegistryPath $RegistryPath -AllowedPolicyPath $AllowedPolicyPath)) {
         throw "Backup contains untrusted registry path '$RegistryPath'. Restore stopped before writing anything."
     }
@@ -75,6 +74,15 @@ function Test-AllowedPolicyPathMatches {
     }
 }
 
+function Test-DefaultMacOSPolicyPath {
+    param([string]$Path)
+
+    foreach ($domain in Get-MacOSPolicyDomain) {
+        if (Test-AllowedPolicyPathMatches -RegistryPath $Path -AllowedPolicyPath "/Library/Managed Preferences/$domain.plist") { return $true }
+    }
+    return $false
+}
+
 function Assert-BackupPolicyKind {
     param(
         [Parameter(Mandatory = $true)]$Backup,
@@ -95,8 +103,8 @@ function Assert-BackupPolicyKind {
     $consistent = switch ($kind) {
         'Registry' { $RegistryPath -like 'Registry::HKEY_*' }
         'JsonFile' { (Test-ManagedPolicyPath -Path $RegistryPath) -and ((Test-AllowedPolicyPathMatches -RegistryPath $RegistryPath -AllowedPolicyPath '/etc/brave/policies/managed/BraveDebloater.json') -or $overrideMatches) }
-        'MacOSPlist' { (Test-ManagedPolicyPath -Path $RegistryPath) -and ((Test-AllowedPolicyPathMatches -RegistryPath $RegistryPath -AllowedPolicyPath '/Library/Managed Preferences/com.brave.Browser.plist') -or $overrideMatches) }
-        'MacOSDefaults' { $RegistryPath -eq 'com.brave.Browser' }
+        'MacOSPlist' { (Test-ManagedPolicyPath -Path $RegistryPath) -and ((Test-DefaultMacOSPolicyPath -Path $RegistryPath) -or $overrideMatches) }
+        'MacOSDefaults' { $RegistryPath -cin (Get-MacOSPolicyDomain) }
         default { throw "Backup has unsupported policy kind '$kind'. Restore stopped before writing anything." }
     }
 
@@ -159,10 +167,38 @@ function Assert-BackupPolicyList {
     }
 }
 
+function Resolve-ProfileBackupCopy {
+    param($ProfileFile, [string]$BackupPath)
+
+    $recorded = [string](Get-RequiredPropertyValue -Object $ProfileFile -Name 'backupPath' -Context 'Backup profile file')
+    $directory = Get-ProfileBackupDirectory -BackupPath $BackupPath
+    $comparison = Get-FileSystemPathComparison
+    $leaf = [System.IO.Path]::GetFileName($recorded)
+    if ($leaf -notlike '*.bak' -or $leaf.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) { throw "Invalid profile backup filename: '$recorded'." }
+    if ([System.IO.Path]::IsPathRooted($recorded)) {
+        # Older runs recorded absolute paths, either in the shared profile-files folder or this run's own folder.
+        $parent = Split-Path -Parent $recorded
+        $shared = Split-Path -Parent $directory
+        if ([string]::Equals((Split-Path -Leaf $parent), 'profile-files', $comparison)) { $directory = $shared }
+        elseif (-not ([string]::Equals((Split-Path -Leaf $parent), (Split-Path -Leaf $directory), $comparison) -and
+                      [string]::Equals((Split-Path -Leaf (Split-Path -Parent $parent)), 'profile-files', $comparison))) {
+            throw "Backup profile source is outside the expected backup folder: $recorded"
+        }
+    }
+    elseif ($leaf -cne $recorded -or -not $ProfileFile.PSObject.Properties['changedPreferences']) {
+        throw "Invalid relative profile backup reference: '$recorded'."
+    }
+
+    $source = Join-Path $directory $leaf
+    $backupRoot = Split-Path -Parent (Get-FullFileSystemPath $BackupPath)
+    if (-not (Test-PathIsUnderDirectory $source $backupRoot -RejectLinks)) { throw "Backup profile source is outside the expected backup folder or follows a link: $source" }
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Profile backup file is missing: $source. Restore stopped before writing anything." }
+    return $source
+}
+
 function Assert-BackupProfileFile {
     param(
         [Parameter(Mandatory = $true)]$ProfileFile,
-        [Parameter(Mandatory = $true)][string]$BackupPath,
         [string]$ProfileRoot
     )
 
@@ -170,18 +206,10 @@ function Assert-BackupProfileFile {
         throw 'This backup includes profile Preferences files, but no Brave profile root is known for this platform. Pass -ProfileRoot with the Brave "User Data" folder those files came from, then rerun the restore command.'
     }
 
-    $source = [string](Get-RequiredPropertyValue -Object $ProfileFile -Name 'backupPath' -Context 'Backup profile file')
     $target = [string](Get-RequiredPropertyValue -Object $ProfileFile -Name 'originalPath' -Context 'Backup profile file')
-    $backupDirectory = Split-Path -Parent (Get-FullFileSystemPath -Path $BackupPath)
-    $profileBackupDirectory = Join-Path $backupDirectory 'profile-files'
-
-    # Profile restores should only read files created beside the selected backup.
-    if (-not (Test-PathIsUnderDirectory -Path $source -Directory $profileBackupDirectory)) {
-        throw "Backup profile source is outside the expected backup folder: $source"
-    }
 
     # Profile restores should only write Brave Preferences files under the selected profile root.
-    if (-not (Test-PathIsUnderDirectory -Path $target -Directory $ProfileRoot)) {
+    if (-not (Test-PathIsUnderDirectory -Path $target -Directory $ProfileRoot -RejectLinks)) {
         throw "Backup profile target is outside the selected profile root: $target. The selected root is '$ProfileRoot'. Pass -ProfileRoot with the Brave folder this backup was made from, then rerun the restore command. Nothing was restored."
     }
     if (-not [string]::Equals((Split-Path -Leaf $target), 'Preferences', (Get-FileSystemPathComparison))) {
@@ -215,8 +243,8 @@ function Assert-BackupObject {
     }
 
     foreach ($profileFile in $profileFiles) {
-        Assert-BackupProfileFile -ProfileFile $profileFile -BackupPath $BackupPath -ProfileRoot $ProfileRoot
-        Assert-BackupProfileCopyExists -ProfileFile $profileFile
+        Assert-BackupProfileFile -ProfileFile $profileFile -ProfileRoot $ProfileRoot
+        [void](Resolve-ProfileBackupCopy $profileFile $BackupPath)
     }
 }
 
@@ -226,15 +254,6 @@ function Assert-BackupSchemaVersion {
     $schemaVersion = Get-RequiredPropertyValue -Object $Backup -Name 'schemaVersion' -Context 'Backup'
     if ($schemaVersion -ne 1) {
         throw "Unsupported backup schema version '$schemaVersion'."
-    }
-}
-
-function Assert-BackupProfileCopyExists {
-    param([Parameter(Mandatory = $true)]$ProfileFile)
-
-    $source = [string](Get-RequiredPropertyValue -Object $ProfileFile -Name 'backupPath' -Context 'Backup profile file')
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-        throw "Profile backup file is missing: $source. Restore stopped before writing anything."
     }
 }
 
@@ -375,7 +394,7 @@ function Get-BackupDescription {
         Assert-BackupPolicyList -Backup $backup -PolicyDefinitions (Get-ManifestMap -Object $Manifest.policies) -DeprecatedPolicyNames @(Get-DeprecatedPolicyNames -Manifest $Manifest)
         if ($null -ne $backup.PSObject.Properties['profileFiles']) {
             foreach ($profileFile in @($backup.profileFiles)) {
-                Assert-BackupProfileCopyExists -ProfileFile $profileFile
+                [void](Resolve-ProfileBackupCopy $profileFile $BackupPath)
             }
         }
     }
@@ -481,15 +500,10 @@ function Get-BackupProfileFilePaths {
     }
 
     foreach ($profileFile in @($backup.profileFiles)) {
-        if ($null -eq $profileFile -or $null -eq $profileFile.PSObject.Properties['backupPath']) {
-            continue
-        }
-        $candidate = [string]$profileFile.backupPath
-        if ([string]::IsNullOrWhiteSpace($candidate)) {
-            continue
-        }
-        if ((Test-PathIsUnderDirectory -Path $candidate -Directory $ProfileBackupDirectory) -and (Test-Path -LiteralPath $candidate)) {
-            Add-StringIfMissing -List $paths -Value (Get-FullFileSystemPath -Path $candidate)
+        try { $candidate = Resolve-ProfileBackupCopy $profileFile $BackupPath }
+        catch { continue }
+        if (Test-PathIsUnderDirectory -Path $candidate -Directory $ProfileBackupDirectory -RejectLinks) {
+            Add-StringIfMissing -List $paths -Value $candidate
         }
     }
 
@@ -503,7 +517,7 @@ function Remove-EmptyProfileBackupDirectory {
     )
 
     # Per-backup folders under profile-files/ are removed once empty; profile-files/ itself stays.
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-PathIsUnderDirectory -Path $Path -Directory $ProfileBackupDirectory)) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-PathIsUnderDirectory -Path $Path -Directory $ProfileBackupDirectory -RejectLinks)) {
         return
     }
     if ((Test-Path -LiteralPath $Path) -and @(Get-ChildItem -LiteralPath $Path -Force).Count -eq 0) {
@@ -587,7 +601,8 @@ function Restore-RegistryBackup {
         [string]$ProfileRoot,
         [string]$AllowedPolicyPath,
         [string]$AllowedUserPolicyPath,
-        [switch]$DoApply
+        [switch]$DoApply,
+        [switch]$RestoreLegacyProfileFiles
     )
 
     if (-not (Test-Path -LiteralPath $BackupPath)) {
@@ -633,6 +648,11 @@ function Restore-RegistryBackup {
         }
     }
 
+    $profilePlans = @(foreach ($profileFile in $profileFiles) {
+        $source = Resolve-ProfileBackupCopy $profileFile $BackupPath
+        Get-ProfileRestorePlan -ProfileFile $profileFile -Source $source -Manifest $Manifest
+    })
+
     foreach ($policy in @($backup.policies)) {
         $name = [string]$policy.name
         $existed = [bool]$policy.existed
@@ -665,21 +685,28 @@ function Restore-RegistryBackup {
         }
     }
 
-    foreach ($profileFile in $profileFiles) {
-        $source = [string]$profileFile.backupPath
-        $target = [string]$profileFile.originalPath
-
-        if (-not $DoApply) {
-            Write-DryRun "Would restore profile file $target."
+    foreach ($plan in $profilePlans) {
+        if ($null -eq $plan.Content) {
+            Write-Step "No matching profile changes to undo in $($plan.Path)."
             continue
         }
-
-        if (Test-Path -LiteralPath $source) {
-            Copy-FileLiteral -SourcePath $source -DestinationPath $target
-            Write-Step "Restored profile file $target."
+        if ($plan.Legacy -and -not $RestoreLegacyProfileFiles) {
+            $reason = "legacy profile file '$($plan.Path)' because the backup did not record which preferences changed. To replace the entire file, preview with -RestoreLegacyProfileFiles, then add -Apply."
+            if ($DoApply) { Write-Warning "Skipped $reason" }
+            else { Write-DryRun "Would skip $reason" }
+            continue
+        }
+        if (-not $DoApply) {
+            if ($plan.Legacy) { Write-DryRun "Would replace the entire profile file '$($plan.Path)' with its saved copy, overwriting later edits." }
+            else { Write-DryRun "Would restore changed preferences in $($plan.Path)." }
         }
         else {
-            Write-Warning "Profile backup file is missing, so this profile file was not restored: $source"
+            if (-not (Test-PathIsUnderDirectory $plan.Path $ProfileRoot -RejectLinks) -or
+                (Get-Utf8FileContent $plan.Path) -cne $plan.Before -or
+                (Test-BraveUsingProfileRoot (Split-Path -Parent (Split-Path -Parent $plan.Path)))) { throw "Profile file '$($plan.Path)' changed or opened during restore. Close Brave and retry." }
+            Set-TextFileContent -Path $plan.Path -Content $plan.Content
+            if ($plan.Legacy) { Write-Step "Replaced the entire profile file '$($plan.Path)' with its saved copy." }
+            else { Write-Step "Restored profile file $($plan.Path) (changed preferences only)." }
         }
     }
 }

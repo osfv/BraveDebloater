@@ -141,7 +141,8 @@ function Resolve-FileSystemLinkPath {
 function Test-PathIsUnderDirectory {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Directory
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [switch]$RejectLinks
     )
 
     $fullPath = Get-FullFileSystemPath -Path $Path
@@ -152,7 +153,20 @@ function Test-PathIsUnderDirectory {
         $fullDirectory = "$fullDirectory$separator"
     }
 
-    return $fullPath.StartsWith($fullDirectory, (Get-FileSystemPathComparison))
+    $comparison = Get-FileSystemPathComparison
+    if (-not $fullPath.StartsWith($fullDirectory, $comparison)) { return $false }
+    if ($RejectLinks) {
+        # A link below the selected root can redirect a later copy or deletion outside it.
+        while ($fullPath -and $fullPath.StartsWith($fullDirectory, $comparison)) {
+            try {
+                if ([System.IO.File]::GetAttributes($fullPath) -band [System.IO.FileAttributes]::ReparsePoint) { return $false }
+            }
+            catch [System.IO.FileNotFoundException] { }
+            catch [System.IO.DirectoryNotFoundException] { }
+            $fullPath = [System.IO.Path]::GetDirectoryName($fullPath)
+        }
+    }
+    return $true
 }
 
 function Get-RequiredPropertyValue {
@@ -262,58 +276,28 @@ function Set-TextFileContent {
 
     $tempDirectory = if ([string]::IsNullOrWhiteSpace($directory)) { '.' } else { $directory }
     $tempPath = Join-Path $tempDirectory ('.{0}.tmp' -f [guid]::NewGuid().ToString('N'))
+    $preserveUnixMetadata = [System.IO.Path]::DirectorySeparatorChar -eq '/' -and [System.IO.File]::Exists($fullPath)
     try {
+        if ($preserveUnixMetadata) {
+            # Start with the original permissions before writing private profile data to the temporary file.
+            & /bin/cp -p $fullPath $tempPath
+            if ($LASTEXITCODE -ne 0) { throw "Could not preserve permissions for '$fullPath'. The original file was kept." }
+        }
         [System.IO.File]::WriteAllText($tempPath, $Content, $Encoding)
-        Copy-UnixFileOwnerAndMode -SourcePath $fullPath -DestinationPath $tempPath
+        if ($preserveUnixMetadata) {
+            # cp may succeed when it cannot preserve ownership. Check after writing, before the atomic rename.
+            $statArgs = if ($IsMacOS) { '-f', '%u:%g:%Lp' } else { '-c', '%u:%g:%a' }
+            $metadata = @(& /usr/bin/stat @statArgs $fullPath $tempPath)
+            if ($LASTEXITCODE -ne 0 -or $metadata.Count -ne 2 -or $metadata[0] -cne $metadata[1]) {
+                throw "Could not preserve owner, group, and permissions for '$fullPath'. The original file was kept."
+            }
+        }
         Move-FileLiteral -SourcePath $tempPath -DestinationPath $fullPath
     }
     finally {
         if ([System.IO.File]::Exists($tempPath)) {
             [System.IO.File]::Delete($tempPath)
         }
-    }
-}
-
-function Test-UnixFileModeSupported {
-    # File.GetUnixFileMode needs .NET 7 (PowerShell 7.3 or newer) and a non-Windows host.
-    return ([System.IO.Path]::DirectorySeparatorChar -ne '\' -and $null -ne [System.IO.File].GetMethod('GetUnixFileMode', [type[]]@([string])))
-}
-
-function Copy-UnixFileOwnerAndMode {
-    param(
-        [Parameter(Mandatory = $true)][string]$SourcePath,
-        [Parameter(Mandatory = $true)][string]$DestinationPath
-    )
-
-    # Replacing a file through a temp file would reset its permissions to the umask default and, under
-    # sudo, hand it to root: a 0600 Brave Preferences file would become a world-readable, root-owned one.
-    if (-not (Test-UnixFileModeSupported) -or -not [System.IO.File]::Exists($SourcePath)) {
-        return
-    }
-
-    try {
-        $sourceStat = (Get-Item -LiteralPath $SourcePath -Force).UnixStat
-        $destinationStat = (Get-Item -LiteralPath $DestinationPath -Force).UnixStat
-        $mode = [int][System.IO.File]::GetUnixFileMode($SourcePath)
-        if ($sourceStat.UserId -ne $destinationStat.UserId -or $sourceStat.GroupId -ne $destinationStat.GroupId) {
-            & chown "$($sourceStat.UserId):$($sourceStat.GroupId)" $DestinationPath 2>$null
-            $ownerCopied = $LASTEXITCODE -eq 0
-            $global:LASTEXITCODE = 0
-            if (-not $ownerCopied) {
-                if ($sourceStat.UserId -ne $destinationStat.UserId) {
-                    # Keep the default mode: the original owner may need its "other" bits to read the new file.
-                    return
-                }
-                # Same owner, another group: the new group must not inherit the old group's access (bits 0070),
-                # so it gets what everyone else has (bits 0007).
-                $mode = ($mode -band (-bnot 56)) -bor (($mode -band 7) -shl 3)
-            }
-        }
-        [System.IO.File]::SetUnixFileMode($DestinationPath, [System.IO.UnixFileMode]$mode)
-    }
-    catch {
-        # Best effort. The content swap must not fail because ownership or mode could not be copied.
-        return
     }
 }
 
@@ -327,6 +311,10 @@ function Move-FileLiteral {
     # profile path containing '[' or ']' could land somewhere else. .NET file APIs are always literal.
     # File.Replace keeps the swap atomic on the same volume; fall back to an overwrite copy elsewhere.
     if ([System.IO.File]::Exists($DestinationPath)) {
+        if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
+            [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
+            return
+        }
         try {
             [System.IO.File]::Replace($SourcePath, $DestinationPath, [NullString]::Value)
             return

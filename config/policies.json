@@ -19,6 +19,17 @@
       "BraveAIChatEnabled"
     ]
   },
+  "macOSPolicySupport": {
+    "recommended": [
+      "MetricsReportingEnabled",
+      "SearchSuggestEnabled",
+      "NetworkPredictionOptions",
+      "SpellCheckServiceEnabled",
+      "TranslateEnabled",
+      "LiveTranslateEnabled"
+    ],
+    "unsupported": ["BackgroundModeEnabled"]
+  },
   "deprecatedPolicies": [
     "PrivacySandboxPromptEnabled",
     "PromotionalTabsEnabled",
@@ -567,8 +578,7 @@
         }
       ],
       "category": "Privacy",
-      "reason": "Disable filling and saving contact information and payment methods on all sites.",
-      "mandatoryOnly": true
+      "reason": "Disable filling and saving contact information and payment methods on all sites."
     },
     "TranslateEnabled": {
       "type": "DWord",

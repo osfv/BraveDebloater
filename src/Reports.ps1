@@ -4,7 +4,8 @@ function Show-PolicyList {
     param(
         [string[]]$PolicyNames,
         [hashtable]$PolicyDefinitions,
-        [string[]]$RemoveNames = @()
+        [string[]]$RemoveNames = @(),
+        [int]$SkippedCount = 0
     )
 
     $rows = foreach ($name in $PolicyNames) {
@@ -19,24 +20,32 @@ function Show-PolicyList {
 
     $rows | Format-Table -AutoSize -Wrap
     foreach ($name in $RemoveNames) {
-        Write-Step "Remove if present: $name. Brave settings control this value again."
+        Write-Step "Remove if present: $name."
     }
-    Write-Step "Policy plan: $(@($PolicyNames).Count) to set, $(@($RemoveNames).Count) to remove if present."
+    if ($SkippedCount -gt 0) {
+        Write-Step 'A stored value for any skipped policy will be removed from this target if present.'
+    }
+    Write-Step "Policy plan: $(@($PolicyNames).Count) to set, $(@($RemoveNames).Count + $SkippedCount) to remove if present."
 }
 
 function Show-FeatureList {
     param(
         [object[]]$Features,
-        [string[]]$SelectedFeatureIds
+        [string[]]$SelectedFeatureIds,
+        [System.Collections.IDictionary]$SkippedPolicies = @{}
     )
 
     $rows = foreach ($feature in @($Features)) {
-        [pscustomobject]@{
+        $row = [ordered]@{
             Feature = [string]$feature.id
             Selected = ($SelectedFeatureIds -contains [string]$feature.id)
             Label = [string]$feature.label
             Reason = [string]$feature.reason
         }
+        if ($SkippedPolicies.Count -gt 0) {
+            $row['Skipped policies'] = (@($feature.policies) | Where-Object { $SkippedPolicies.Contains($_) }) -join ', '
+        }
+        [pscustomobject]$row
     }
 
     $rows | Format-Table -AutoSize -Wrap
@@ -72,36 +81,12 @@ function Show-VersionInfo {
 }
 
 function Get-DnsOverHttpsStatusText {
-    param(
-        [Parameter(Mandatory = $true)]$Target
-    )
+    param([Parameter(Mandatory = $true)]$Report, [switch]$CaseSensitive)
 
-    # -Doctor must read the DNS policies added in 0.4.0, not only feature toggles.
-    # Get-PolicyValue covers registry, Linux JSON, and macOS defaults/plist targets.
-    $modeValue = Get-PolicyValue -Target $Target -Name 'DnsOverHttpsMode'
-    $templateValue = Get-PolicyValue -Target $Target -Name 'DnsOverHttpsTemplates'
-    if ($modeValue.ReadError -or $templateValue.ReadError) {
-        $failed = if ($modeValue.ReadError) { $modeValue } else { $templateValue }
-        $detail = Get-PolicyValueErrorMessage -Value $failed
-        if ([string]::IsNullOrWhiteSpace($detail)) {
-            return 'could not be read'
-        }
-        return "could not be read ($detail)"
-    }
-
-    $mode = ''
-    if ($modeValue.Exists -and $null -ne $modeValue.Value) {
-        $mode = ([string]$modeValue.Value).Trim()
-    }
-    $resolver = ''
-    if ($templateValue.Exists -and $null -ne $templateValue.Value) {
-        if ($templateValue.Value -is [System.Array]) {
-            $resolver = ((@($templateValue.Value) | ForEach-Object { [string]$_ }) -join ' ').Trim()
-        }
-        else {
-            $resolver = ([string]$templateValue.Value).Trim()
-        }
-    }
+    if (-not $Report.CanRead) { return 'unknown (policy scan incomplete)' }
+    $values = Get-PolicyEntryMap -Entries $Report.Entries -CaseSensitive:$CaseSensitive
+    $mode = if ($values.ContainsKey('DnsOverHttpsMode')) { ([string]$values['DnsOverHttpsMode'].Value).Trim() }
+    $resolver = if ($values.ContainsKey('DnsOverHttpsTemplates')) { ($values['DnsOverHttpsTemplates'].Value -join ' ').Trim() }
 
     if ([string]::IsNullOrWhiteSpace($mode) -and [string]::IsNullOrWhiteSpace($resolver)) {
         return 'not managed'
@@ -116,34 +101,20 @@ function Get-DnsOverHttpsStatusText {
 }
 
 function Write-DnsOverHttpsDoctorStatus {
-    param(
-        [Parameter(Mandatory = $true)]$CurrentUserTarget,
-        [Parameter(Mandatory = $true)]$LocalMachineTarget,
-        $UserProfileTarget
-    )
+    param([object[]]$Reports, [string]$TargetKind)
 
-    $items = @(
-        [pscustomobject]@{ Scope = 'CurrentUser'; Target = $CurrentUserTarget },
-        [pscustomobject]@{ Scope = 'LocalMachine'; Target = $LocalMachineTarget }
-    )
-    if ($null -ne $UserProfileTarget) {
-        $items = @($items[0], [pscustomobject]@{ Scope = 'CurrentUser profile'; Target = $UserProfileTarget }, $items[1])
-    }
-    # -PolicyPath selects one file on Linux and macOS LocalMachine. Both scopes resolve to
-    # that file, so report the selected target once instead of printing the same line twice.
-    if ($CurrentUserTarget.Kind -ne 'Registry' -and $CurrentUserTarget.Path -eq $LocalMachineTarget.Path) {
-        $items = @([pscustomobject]@{ Scope = 'LocalMachine'; Target = $LocalMachineTarget })
-    }
-
-    $statuses = @($items | ForEach-Object { Get-DnsOverHttpsStatusText -Target $_.Target })
+    $statuses = @(foreach ($report in $Reports) {
+        if ($TargetKind -eq 'MacOSDefaults' -and $report.Scope -eq 'CurrentUser') { 'not managed' }
+        else { Get-DnsOverHttpsStatusText -Report $report -CaseSensitive:($TargetKind -eq 'JsonFile') }
+    })
     $unique = @($statuses | Select-Object -Unique)
-    if ($items.Count -eq 1 -or $unique.Count -eq 1) {
+    if ($unique.Count -eq 1) {
         Write-Step "DNS over HTTPS: $($statuses[0])"
         return
     }
 
-    $parts = for ($index = 0; $index -lt $items.Count; $index++) {
-        "$($items[$index].Scope) $($statuses[$index])"
+    $parts = for ($index = 0; $index -lt $Reports.Count; $index++) {
+        "$($Reports[$index].Scope) $($statuses[$index])"
     }
     Write-Step ("DNS over HTTPS: " + ($parts -join '; '))
 }
@@ -156,7 +127,8 @@ function Show-DoctorReport {
         [string]$ProfileRoot,
         [string]$BackupDirectory,
         [string]$PlatformName,
-        [string]$PolicyPath
+        [string]$PolicyPath,
+        [ValidateSet('Stable', 'Beta', 'Nightly')][string]$Channel = 'Stable'
     )
 
     Write-Step 'Doctor report (read-only). No policy, backup, or profile files will be changed.'
@@ -170,16 +142,24 @@ function Show-DoctorReport {
     }
     # -PolicyPath only affects file targets (Linux JSON, macOS machine plist). Passing it to both
     # scopes keeps Linux on a single report for the selected file instead of also scanning the default path.
-    $currentUserTarget = Get-PolicyTarget -PlatformName $PlatformName -ScopeName 'CurrentUser' -OverridePath $PolicyPath -ReadOnly
-    $localMachineTarget = Get-PolicyTarget -PlatformName $PlatformName -ScopeName 'LocalMachine' -OverridePath $PolicyPath -ReadOnly
+    $currentUserTarget = Get-PolicyTarget -PlatformName $PlatformName -ScopeName 'CurrentUser' -OverridePath $PolicyPath -Channel $Channel -ReadOnly
+    $localMachineTarget = Get-PolicyTarget -PlatformName $PlatformName -ScopeName 'LocalMachine' -OverridePath $PolicyPath -Channel $Channel -ReadOnly
     $readsPoliciesByName = $currentUserTarget.Kind -in @('MacOSDefaults', 'MacOSPlist')
-    $currentUserReport = Get-PolicyReport -Target $currentUserTarget -ScopeName 'CurrentUser' -PolicyNames $probedPolicyNames.ToArray()
-    $localMachineReport = Get-PolicyReport -Target $localMachineTarget -ScopeName 'LocalMachine' -PolicyNames $probedPolicyNames.ToArray()
-    $reports = @($currentUserReport, $localMachineReport)
+    $linuxDirectory = $localMachineTarget.Kind -eq 'JsonFile' -and [string]::IsNullOrWhiteSpace($PolicyPath)
+    $linuxFile = $localMachineTarget.Kind -eq 'JsonFile' -and -not $linuxDirectory
+    if ($linuxDirectory) {
+        $localMachineReport = Get-LinuxPolicyReport -Path (Split-Path -Parent $localMachineTarget.Path) -Directory
+    }
+    else {
+        $localMachineReport = Get-PolicyReport -Target $localMachineTarget -ScopeName 'LocalMachine' -PolicyNames $probedPolicyNames.ToArray()
+    }
     if ($currentUserTarget.Kind -ne 'Registry' -and $currentUserTarget.Path -eq $localMachineTarget.Path) {
-        # Platforms like Linux expose a single machine-wide managed policy file, so both
-        # scopes resolve to the same path. List it once to avoid double-counting entries.
+        $currentUserReport = $localMachineReport
         $reports = @($localMachineReport)
+    }
+    else {
+        $currentUserReport = Get-PolicyReport -Target $currentUserTarget -ScopeName 'CurrentUser' -PolicyNames $probedPolicyNames.ToArray()
+        $reports = @($currentUserReport, $localMachineReport)
     }
     # BraveDebloater 0.9.4 and earlier exported macOS profiles without PayloadScope, which macOS
     # installs for one user. Brave applies those as mandatory too, so report them instead of
@@ -188,9 +168,10 @@ function Show-DoctorReport {
     # replaces that plist, so the comparison would be wrong and the user folder is skipped.
     $userProfileReport = $null
     if ($currentUserTarget.Kind -eq 'MacOSDefaults' -and [string]::IsNullOrWhiteSpace($PolicyPath)) {
-        $userProfileTarget = [pscustomobject]@{ Platform = 'macOS'; Kind = 'MacOSPlist'; Path = (Get-MacOSUserProfilePolicyPath) }
+        $userProfileTarget = [pscustomobject]@{ Platform = 'macOS'; Kind = 'MacOSPlist'; Path = (Get-MacOSUserProfilePolicyPath -Channel $Channel) }
         if (Test-Path -LiteralPath $userProfileTarget.Path) {
             $userProfileReport = Get-PolicyReport -Target $userProfileTarget -ScopeName 'CurrentUser profile' -PolicyNames $probedPolicyNames.ToArray()
+            $userProfileDnsReport = $userProfileReport.PSObject.Copy()
             if ($userProfileReport.CanRead -and $localMachineReport.CanRead) {
                 $machineEntries = Get-PolicyEntryMap -Entries $localMachineReport.Entries
                 $userOnlyEntries = @($userProfileReport.Entries | Where-Object {
@@ -211,7 +192,10 @@ function Show-DoctorReport {
     foreach ($report in $reports) {
         if (-not $report.CanRead) {
             [void]$unreadableScopes.Add([string]$report.Scope)
-            Write-Step "$($report.Scope) policies: could not be read ($($report.ErrorMessage))"
+            if ($linuxDirectory -and $report.Entries.Count -gt 0) {
+                Write-Step "$($report.Scope) policies: read $($report.Entries.Count) distinct value(s) from readable files. Scan incomplete ($($report.ErrorMessage))"
+            }
+            else { Write-Step "$($report.Scope) policies: could not be read ($($report.ErrorMessage))" }
             continue
         }
 
@@ -230,7 +214,13 @@ function Show-DoctorReport {
         Write-Step "CurrentUser profile: a configuration profile installed for this user only sets $($userProfileReport.Entries.Count) value(s) in $($userProfileReport.Path). Brave applies them as mandatory for this user. To apply them to every user, export the profile again and install it."
     }
 
-    if (-not $localMachineReport.CanRead) {
+    if ($linuxFile) {
+        Write-Step "Machine-wide policies: -PolicyPath limits this report to '$($localMachineReport.Path)'. Run -Doctor without -PolicyPath to inspect the managed directory."
+    }
+    elseif ($linuxDirectory -and -not $localMachineReport.CanRead -and $localMachineReport.Entries.Count -gt 0) {
+        Write-Step 'Machine-wide policies: detected in readable files. Other values could not be checked.'
+    }
+    elseif (-not $localMachineReport.CanRead) {
         Write-Step 'Machine-wide policies: unknown because LocalMachine policies could not be read.'
     }
     elseif ($localMachineReport.Entries.Count -gt 0) {
@@ -252,6 +242,9 @@ function Show-DoctorReport {
     if ($safetyFindings.Count -eq 0 -and $unreadableScopes.Count -eq 0) {
         if ($readsPoliciesByName) {
             Write-Step 'Safety: no explicitly blocked names were found among the policies checked.'
+        }
+        elseif ($linuxFile) {
+            Write-Step 'Safety: no protected Brave policy names were detected in the selected file.'
         }
         else {
             Write-Step 'Safety: no protected Brave policy names were detected.'
@@ -295,13 +288,21 @@ function Show-DoctorReport {
     }
 
     $currentUserPolicies = Get-PolicyEntryMap -Entries $currentUserReport.Entries
+    $localMachinePolicies = Get-PolicyEntryMap -Entries $localMachineReport.Entries -CaseSensitive:($localMachineTarget.Kind -eq 'JsonFile')
+    $ignoredUserPolicies = @{}
+    if ($currentUserTarget.Kind -eq 'MacOSDefaults') {
+        $ignoredUserPolicies = Get-MacOSSkippedPolicies -Support $Manifest.macOSPolicySupport -Names $PolicyDefinitions.Keys -RecommendedOnly
+        foreach ($name in $ignoredUserPolicies.Keys) { $currentUserPolicies.Remove($name) }
+        foreach ($name in $Manifest.macOSPolicySupport.unsupported) { $localMachinePolicies.Remove($name) }
+    }
     if ($null -ne $userProfileReport -and $userProfileReport.CanRead) {
         # Profile values are mandatory and take precedence over the recommended defaults domain.
         foreach ($entry in @($userProfileReport.Entries)) {
-            $currentUserPolicies[[string]$entry.Name] = $entry
+            if ($Manifest.macOSPolicySupport.unsupported -notcontains $entry.Name) {
+                $currentUserPolicies[[string]$entry.Name] = $entry
+            }
         }
     }
-    $localMachinePolicies = Get-PolicyEntryMap -Entries $localMachineReport.Entries
 
     Write-Step 'Policy scopes:'
     $scopeRows = foreach ($report in $reports) {
@@ -338,11 +339,13 @@ function Show-DoctorReport {
     $featureColumns = if ($reports.Count -eq 1) { @('Feature', 'LocalMachine', 'Label') } else { @('Feature', 'CurrentUser', 'LocalMachine', 'Label') }
     $featureRows | Format-Table -Property $featureColumns -AutoSize -Wrap
 
-    $dnsUserProfileTarget = if ($null -ne $userProfileReport) { $userProfileTarget } else { $null }
-    Write-DnsOverHttpsDoctorStatus -CurrentUserTarget $currentUserTarget -LocalMachineTarget $localMachineTarget -UserProfileTarget $dnsUserProfileTarget
+    $dnsReports = $reports
+    if ($null -ne $userProfileReport) { $dnsReports = @($currentUserReport, $userProfileDnsReport, $localMachineReport) }
+    Write-DnsOverHttpsDoctorStatus -Reports $dnsReports -TargetKind $currentUserTarget.Kind
 
     $deprecatedPolicyNames = @(Get-DeprecatedPolicyNames -Manifest $Manifest)
     $obsoleteRows = New-Object System.Collections.Generic.List[object]
+    $siblingSources = New-Object System.Collections.Generic.List[string]
     $unknownRows = New-Object System.Collections.Generic.List[object]
     foreach ($report in $reports) {
         foreach ($entry in @($report.Entries)) {
@@ -353,22 +356,38 @@ function Show-DoctorReport {
                 Value = $entry.Value
                 Kind = [string]$entry.Kind
             }
-            if ($deprecatedPolicyNames -contains $entryName) {
-                [void]$obsoleteRows.Add($row)
+            $obsolete = $deprecatedPolicyNames -contains $entryName
+            $known = $PolicyDefinitions.ContainsKey($entryName)
+            if ($localMachineTarget.Kind -eq 'JsonFile') {
+                $obsolete = $deprecatedPolicyNames -ccontains $entryName
+                $known = $PolicyDefinitions.Keys -ccontains $entryName
             }
-            elseif (-not $PolicyDefinitions.ContainsKey($entryName)) {
+            if ($obsolete) {
+                [void]$obsoleteRows.Add($row)
+                if ($linuxDirectory) {
+                    $row | Add-Member -NotePropertyName Source -NotePropertyValue ($entry.Sources -join ', ')
+                    foreach ($source in $entry.Sources) {
+                        if ($source -cne $localMachineTarget.Path -and -not $siblingSources.Contains($source)) { [void]$siblingSources.Add($source) }
+                    }
+                }
+            }
+            elseif (-not $known) {
                 [void]$unknownRows.Add($row)
             }
         }
     }
 
     if ($obsoleteRows.Count -gt 0) {
-        $profileObsoleteRows = @($obsoleteRows.ToArray() | Where-Object { $_.Scope -eq 'CurrentUser profile' })
-        if ($profileObsoleteRows.Count -lt $obsoleteRows.Count) {
+        $machineProfile = $localMachineTarget.Kind -eq 'MacOSPlist' -and (Test-MacOSManagedPreferencesPath -Path $localMachineTarget.Path)
+        $profileObsoleteRows = @($obsoleteRows.ToArray() | Where-Object { $_.Scope -eq 'CurrentUser profile' -or ($machineProfile -and $_.Scope -eq 'LocalMachine') })
+        if ($siblingSources.Count -gt 0) {
+            Write-Step "Obsolete leftover policies: detected in $($siblingSources -join ', '). Update those files. -Apply removes these names only from $($localMachineTarget.Path)."
+        }
+        elseif ($profileObsoleteRows.Count -lt $obsoleteRows.Count) {
             Write-Step 'Obsolete leftover policies: detected. Rerun with -Apply to remove them.'
         }
         if ($profileObsoleteRows.Count -gt 0) {
-            Write-Step 'Obsolete leftover policies: detected in a configuration profile, which -Apply cannot change. Export the profile again, install it, and remove the old profile in System Settings > General > Device Management.'
+            Write-Step 'Obsolete leftover policies: detected in a configuration profile, which -Apply cannot change. Check which profile supplies the policy in System Settings > General > Device Management. For a BraveDebloater profile, export and install all policies you want for this channel. For an organization profile, ask its administrator to update it.'
         }
         $obsoleteRows.ToArray() | Format-Table -AutoSize -Wrap
     }
@@ -377,8 +396,14 @@ function Show-DoctorReport {
         Write-Step 'Unknown Brave policies: detected. These may have been set by Brave, another tool, or an organization.'
         $unknownRows.ToArray() | Format-Table -AutoSize -Wrap
     }
+    elseif ($unreadableScopes.Count -gt 0) {
+        Write-Step 'Unknown Brave policies: scan incomplete. Check the read errors above.'
+    }
     elseif ($readsPoliciesByName) {
         Write-Step 'Unknown Brave policies: not fully checked. Open brave://policy to review policies outside the macOS scan.'
+    }
+    elseif ($linuxFile) {
+        Write-Step 'Unknown Brave policies: none detected in the selected file.'
     }
     else {
         Write-Step 'Unknown Brave policies: none detected.'
