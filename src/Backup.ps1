@@ -629,6 +629,9 @@ function Restore-RegistryBackup {
                 $backup.registryPath = $selectedPath
             }
         }
+        if (-not (Test-AllowedPolicyPathMatches $backup.registryPath $AllowedPolicyPath)) {
+            throw "Backup contains untrusted registry path '$($backup.registryPath)'. It does not match the selected policy path '$AllowedPolicyPath'."
+        }
     }
     Assert-BackupObject -Backup $backup -Manifest $Manifest -BackupPath $BackupPath -ProfileRoot $ProfileRoot -AllowedPolicyPath $AllowedPolicyPath -AllowedUserPolicyPath $AllowedUserPolicyPath -DoApply:$DoApply
     $policyTarget = [pscustomobject]@{
@@ -641,7 +644,8 @@ function Restore-RegistryBackup {
         $policyTarget.Path = Get-FullFileSystemPath -Path $policyTarget.Path
     }
     if ($policyTarget.Kind -eq 'JsonFile') {
-        $policyTarget.Path = Resolve-LinuxPolicyPath -Path $policyTarget.Path -ForWrite:$DoApply
+        # A link here means the authorized path changed. Never follow it to a new destination.
+        Assert-LinuxPolicyWritePath -Path $policyTarget.Path
     }
     # Refused for previews too, so a dry-run never promises a restore that -Apply would turn down.
     if ($policyTarget.Kind -eq 'MacOSPlist' -and (Test-MacOSManagedPreferencesPath -Path $policyTarget.Path)) {
@@ -675,6 +679,9 @@ function Restore-RegistryBackup {
         $source = Resolve-ProfileBackupCopy $profileFile $BackupPath
         Get-ProfileRestorePlan -ProfileFile $profileFile -Source $source -Manifest $Manifest
     })
+    if ($profilePlans | Where-Object { $null -ne $_.Content -and (-not $_.Legacy -or $RestoreLegacyProfileFiles) }) {
+        Assert-UnixProfileWriteRoot -Root $ProfileRoot
+    }
 
     foreach ($policy in @($backup.policies)) {
         $name = [string]$policy.name

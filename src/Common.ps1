@@ -257,6 +257,23 @@ function Get-JsonFileContent {
     return (ConvertFrom-JsonText -Json $raw)
 }
 
+function Initialize-UnixFileWriter {
+    if (-not ('BraveDebloater.UnixFileWriter' -as [type])) {
+        Add-Type -LiteralPath (Join-Path $PSScriptRoot 'UnixFileWriter.cs') -ErrorAction Stop
+    }
+}
+
+function Assert-UnixProfileWriteRoot {
+    param([string]$Root)
+
+    if ([IO.Path]::DirectorySeparatorChar -ne '/' -or -not $Root -or -not (Test-IsAdministrator)) { return }
+    $path = Get-FullFileSystemPath $Root
+    if (-not [IO.Directory]::Exists($path)) { return }
+    Initialize-UnixFileWriter
+    try { [BraveDebloater.UnixFileWriter]::CheckProfileRoot($path) }
+    catch { throw "Cannot use the profile root '$path' for an elevated write. Pass its real directory with -ProfileRoot. No policies or profiles were changed. $($_.Exception.GetBaseException().Message)" }
+}
+
 function Set-TextFileContent {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -274,9 +291,7 @@ function Set-TextFileContent {
     $fullPath = Get-FullFileSystemPath -Path $Path
     $directory = Split-Path -Parent $fullPath
     if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
-        if (-not ('BraveDebloater.UnixFileWriter' -as [type])) {
-            Add-Type -LiteralPath (Join-Path $PSScriptRoot 'UnixFileWriter.cs') -ErrorAction Stop
-        }
+        Initialize-UnixFileWriter
         if ($ProfileRoot) { $ProfileRoot = Get-FullFileSystemPath $ProfileRoot }
         [BraveDebloater.UnixFileWriter]::Write($fullPath, $ProfileRoot, $Content, $Encoding)
         return

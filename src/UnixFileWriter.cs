@@ -12,8 +12,10 @@ namespace BraveDebloater
     {
         private static readonly bool Mac = RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
         private static readonly Architecture Arch = RuntimeInformation.ProcessArchitecture;
-        private static readonly int NoFollow = Mac ? 0x100 :
-            (Arch == Architecture.Arm || Arch == Architecture.Arm64 || Arch.ToString() == "Ppc64le" ? 0x8000 : 0x20000);
+        private static readonly bool ArmOrPower = Arch == Architecture.Arm || Arch == Architecture.Arm64 || Arch.ToString() == "Ppc64le";
+        private static readonly int NoFollow = Mac ? 0x100 : (ArmOrPower ? 0x8000 : 0x20000);
+        // Darwin O_SEARCH, Linux O_PATH | O_DIRECTORY. Traversal does not require listing a directory.
+        private static readonly int SearchFlags = Mac ? 0x41100000 : 0x280000 | (ArmOrPower ? 0x4000 : 0x10000);
         private static readonly int ReadFlags = NoFollow | (Mac ? 0x1000004 : 0x80800); // O_CLOEXEC | O_NONBLOCK
         private const int Directory = 0x4000, Regular = 0x8000, TypeMask = 0xf000;
         private const int OwnerOnly = 448; // 0700
@@ -25,6 +27,7 @@ namespace BraveDebloater
         [DllImport("System.Native", EntryPoint = "SystemNative_FStat", SetLastError = true)]
         private static extern int FStat(SafeFileHandle fd, out Status status);
         [DllImport("libc", SetLastError = true)] private static extern int open(string path, int flags);
+        [DllImport("libc", SetLastError = true)] private static extern IntPtr readlink(string path, byte[] buffer, UIntPtr size);
         [DllImport("libc", SetLastError = true)] private static extern int openat(SafeFileHandle dir, string path, int flags);
         [DllImport("libc", SetLastError = true)] private static extern int mkdirat(SafeFileHandle dir, string path, uint mode);
         [DllImport("libc", SetLastError = true)] private static extern int renameat(SafeFileHandle from, string oldName, SafeFileHandle to, string newName);
@@ -57,43 +60,58 @@ namespace BraveDebloater
             return status;
         }
 
+        private static string ExpandMacSystemAlias(string path)
+        {
+            // Walk the fixed destination of macOS's system aliases with O_NOFOLLOW as well.
+            foreach (string alias in new[] { "/var", "/tmp", "/etc" })
+            {
+                if (path != alias && !path.StartsWith(alias + "/", StringComparison.Ordinal)) continue;
+                var name = new byte[64];
+                int length = (int)readlink(alias, name, (UIntPtr)name.Length);
+                if (length > 0 && length < name.Length)
+                {
+                    string target = Encoding.UTF8.GetString(name, 0, length);
+                    if (target == "private" + alias || target == "/private" + alias) return "/private" + path;
+                }
+            }
+            return path;
+        }
+
         private static SafeFileHandle OpenParent(string root, string parent)
         {
             var relative = String.IsNullOrEmpty(root) ? "." : Path.GetRelativePath(root, parent);
             if (relative == ".." || relative.StartsWith("../", StringComparison.Ordinal))
                 throw new IOException("Destination is outside the selected profile root.");
+            bool privileged = geteuid() == 0;
+            if (privileged && Mac) parent = ExpandMacSystemAlias(parent);
             var parts = parent.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
             int rootDepth = relative == "." ? parts.Length : parts.Length - relative.Split('/').Length;
-            bool privileged = geteuid() == 0, trustedAncestors = true;
-            var dir = Handle(open("/", ReadFlags), "/");
+            var dir = Handle(open("/", SearchFlags), "/");
             try
             {
                 for (int i = 0; i < parts.Length; i++)
                 {
                     string part = parts[i];
-                    if (privileged)
-                    {
-                        var status = Stat(dir);
-                        trustedAncestors &= status.Uid == 0 && (status.Mode & 18) == 0; // 0022
-                    }
-                    // Permit system aliases such as macOS /var. Never follow profile descendants
-                    // or a link supplied by another account during an elevated write.
-                    bool follow = i < rootDepth && (!privileged || trustedAncestors);
-                    int flags = follow ? ReadFlags & ~NoFollow : ReadFlags;
+                    bool follow = !privileged && i < rootDepth;
+                    int flags = follow ? SearchFlags : SearchFlags | NoFollow;
                     int fd = openat(dir, part, flags);
                     if (fd < 0 && Marshal.GetLastWin32Error() == 2 && String.IsNullOrEmpty(root))
                     {
                         if (mkdirat(dir, part, 511) != 0 && Marshal.GetLastWin32Error() != 17) throw Error(part);
-                        fd = openat(dir, part, ReadFlags);
+                        fd = openat(dir, part, SearchFlags | NoFollow);
                     }
                     var next = Handle(fd, part);
                     dir.Dispose();
                     dir = next;
-                    if ((Stat(dir).Mode & TypeMask) != Directory) throw new IOException("Expected a directory: " + part);
                 }
                 return dir;
             }
             catch { dir.Dispose(); throw; }
+        }
+
+        public static void CheckProfileRoot(string root)
+        {
+            using (OpenParent(root, root)) { }
         }
 
         public static void Write(string path, string root, string content, Encoding encoding)

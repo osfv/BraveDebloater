@@ -202,10 +202,27 @@ $deletedFile = Join-Path $deletedRoot 'Profile 1/Preferences'
 $deletedPolicy = Join-Path $TempRoot 'deleted-profile-policy.json'
 $deletedBackups = Join-Path $TempRoot 'DeletedProfileBackups'
 foreach ($file in @($survivingFile, $deletedFile)) { Set-TextFileContent $file $original }
-& $scriptPath -Platform Linux -OnlyFeature Rewards -IncludeProfilePreferences -Apply -ProfileRoot $deletedRoot -PolicyPath $deletedPolicy -BackupDirectory $deletedBackups *> $null
+$applyProfiles = @{ Platform = 'Linux'; OnlyFeature = 'Rewards'; IncludeProfilePreferences = $true; ProfileRoot = $deletedRoot; PolicyPath = $deletedPolicy; BackupDirectory = $deletedBackups }
+# A root the privileged writer rejects must stop the command before any policy or backup write.
+function Test-RejectedProfileRoot {
+    param([hashtable]$Parameters)
+    function Deny-TestProfileRoot { param($Root) throw "Rejected test root '$Root'." }
+    Set-Alias -Name Assert-UnixProfileWriteRoot -Value Deny-TestProfileRoot
+    $failure = ''
+    try { & $scriptPath @Parameters -Apply *> $null }
+    catch { $failure = $_.Exception.Message }
+    if ($failure -cne "Rejected test root '$deletedRoot'.") { throw "Missing profile root preflight: $failure" }
+}
+Test-RejectedProfileRoot $applyProfiles
+if ((Test-Path -LiteralPath $deletedPolicy) -or (Test-Path -LiteralPath $deletedBackups)) { throw 'A rejected profile root left partial apply changes.' }
+& $scriptPath @applyProfiles -Apply *> $null
 [IO.File]::Delete($deletedFile)
 [IO.Directory]::Delete((Split-Path -Parent $deletedFile))
 $undoDeleted = @{ UndoFromBackup = 'Latest'; BackupDirectory = $deletedBackups; ProfileRoot = $deletedRoot; PolicyPath = $deletedPolicy }
+Test-RejectedProfileRoot $undoDeleted
+if (-not (Get-JsonFileContent $deletedPolicy).BraveRewardsDisabled -or (Get-JsonFileContent $survivingFile).brave.rewards.enabled) {
+    throw 'A rejected profile root left partial undo changes.'
+}
 foreach ($apply in @($false, $true)) {
     $output = & $scriptPath @undoDeleted -Apply:$apply *>&1 | Out-String -Width 4096
     if (-not $output.Contains("Skipping missing profile file '$deletedFile'.") -or (Test-Path -LiteralPath (Split-Path -Parent $deletedFile))) {
@@ -419,6 +436,24 @@ if ((Get-Variable -Name IsLinux -Scope Global -ErrorAction SilentlyContinue) -an
         throw 'Applying through a policy link did not update and back up the real file.'
     }
 
+    & {
+        function Resolve-LinuxPolicyPath {
+            param([string]$Path)
+            if ($Path -cne $policyLink) { throw 'Undo resolved a path again after authorizing it.' }
+            return $realPolicy
+        }
+        # Model a failed no-follow check after selection. No actual paths are changed.
+        function Test-PathIsUnderDirectory { return $false }
+        foreach ($apply in @($false, $true)) {
+            $failure = ''
+            try { Restore-RegistryBackup -BackupPath $linkBackup -AllowedPolicyPath $policyLink -Manifest $manifest -DoApply:$apply *> $null }
+            catch { $failure = $_.Exception.Message }
+            if ($failure -notlike '*inspect its destination*' -or (Get-JsonFileContent $realPolicy).BraveRewardsDisabled -ne $true) {
+                throw "Undo did not reject a change to the authorized destination before writing: $failure"
+            }
+        }
+    }
+
     $otherPolicy = Join-Path $TempRoot 'linked-policy-other.json'
     Set-TextFileContent $otherPolicy '{"Other":"untouched"}'
     [IO.File]::Delete($policyLink)
@@ -452,11 +487,26 @@ if ((Get-Variable -Name IsLinux -Scope Global -ErrorAction SilentlyContinue) -an
     if ((Get-JsonFileContent $realPolicy).PSObject.Properties['BraveRewardsDisabled']) { throw 'Undo with a confirmed legacy link destination failed.' }
 
     & {
+        $systemPolicy = '/etc/brave/policies/managed/BraveDebloater.json'
+        $systemBackup = Join-Path $TempRoot 'system-link-backup.json'
+        $systemRecord = Get-JsonFileContent $linkBackup
+        $systemRecord.registryPath = $systemPolicy
+        Set-JsonFileContent $systemBackup $systemRecord
         function Test-PathIsUnderDirectory { return $false }
-        $failure = ''
-        try { Resolve-LinuxPolicyPath -Path '/etc/brave/policies/managed/BraveDebloater.json' -ForWrite | Out-Null }
-        catch { $failure = $_.Exception.Message }
-        if ($failure -notlike '*inspect its destination*') { throw 'Implicit system policy writes accepted a linked path.' }
+        function Test-IsAdministrator { return $true }
+        function Set-PolicyValue { throw 'Unexpected policy write.' }
+        function Remove-PolicyValue { throw 'Unexpected policy removal.' }
+        foreach ($apply in @($false, $true)) {
+            $failure = ''
+            try { Get-PolicyTarget -PlatformName Linux -ScopeName LocalMachine -Apply:$apply | Out-Null }
+            catch { $failure = $_.Exception.Message }
+            if ($failure -notlike '*inspect its destination*') { throw 'The policy plan accepted a linked system path.' }
+            $failure = ''
+            try { Restore-RegistryBackup -BackupPath $systemBackup -Manifest $manifest -DoApply:$apply *> $null }
+            catch { $failure = $_.Exception.Message }
+            if ($failure -notlike '*inspect its destination*') { throw 'The restore plan accepted a linked system path.' }
+        }
+        if ((Get-PolicyTarget -PlatformName Linux -ScopeName LocalMachine -ReadOnly).Path -cne $systemPolicy) { throw 'A read-only inspection was blocked.' }
     }
 
     # Restore must not treat differently cased sibling paths as trusted on case-sensitive systems.
@@ -831,6 +881,18 @@ if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
         throw 'Atomic replacement of a read-only file must preserve its 0444 mode.'
     }
     if (@(Get-ChildItem -LiteralPath $modeDirectory -Force -Filter '.bravedebloater-*').Count) { throw 'The atomic writer left a staging directory.' }
+
+    $searchDirectory = Join-Path $modeDirectory 'search-only'
+    $exportDirectory = Join-Path $searchDirectory 'exports'
+    New-DirectoryLiteral -Path $exportDirectory
+    & /bin/chmod 111 $searchDirectory
+    if ($LASTEXITCODE -ne 0) { throw 'Could not set up a search-only directory.' }
+    try {
+        $export = Join-Path $exportDirectory 'mac.mobileconfig'
+        & $scriptPath -Platform macOS -OnlyFeature Wallet -ExportPolicyPath $export *> $null
+        if ((Get-Utf8FileContent $export) -notmatch 'BraveWalletDisabled') { throw 'Export through a search-only directory failed.' }
+    }
+    finally { & /bin/chmod 700 $searchDirectory }
 
     # The system policy file and the brave/policies/managed folders must be readable by the Brave user.
     $outerDirectory = Join-Path $modeDirectory 'etc'

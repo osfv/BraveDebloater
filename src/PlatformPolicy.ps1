@@ -175,7 +175,7 @@ function Get-RegistryBasePath {
         }
     }
 
-    if ($ScopeName -eq 'LocalMachine' -and -not $ReadOnly) {
+    if ($Apply -and $ScopeName -eq 'LocalMachine' -and -not $ReadOnly) {
         if (-not (Test-IsAdministrator)) {
             throw 'LocalMachine scope needs an elevated PowerShell session. Use -Scope CurrentUser, or reopen PowerShell as administrator/root and run the command again.'
         }
@@ -214,7 +214,7 @@ function Get-PolicyTarget {
             if ($Apply -and -not $ReadOnly -and [string]::IsNullOrWhiteSpace($OverridePath) -and -not (Test-IsAdministrator)) {
                 throw "Linux managed policies are written to '$path' and need root. Rerun the command with sudo, or use -PolicyPath to write a test file somewhere you can access."
             }
-            $path = Resolve-LinuxPolicyPath -Path $path -ForWrite:($Apply -and -not $ReadOnly)
+            $path = Resolve-LinuxPolicyPath -Path $path -ReadOnly:$ReadOnly
             return [pscustomobject]@{ Platform = $PlatformName; Kind = 'JsonFile'; Path = $path }
         }
         'macOS' {
@@ -367,23 +367,30 @@ function Assert-PolicyOutputPath {
     }
 }
 
+function Assert-LinuxPolicyWritePath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if ([IO.Path]::DirectorySeparatorChar -eq '/' -and -not $IsMacOS -and -not (Test-PathIsUnderDirectory -Path $Path -Directory '/' -RejectLinks)) {
+        throw "The policy path '$Path' contains a link. Inspect its destination and pass the real file with -PolicyPath."
+    }
+}
+
 function Resolve-LinuxPolicyPath {
-    param([Parameter(Mandatory = $true)][string]$Path, [switch]$ForWrite, [switch]$ConfirmDestination)
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$ReadOnly, [switch]$ConfirmDestination)
 
     if ([IO.Path]::DirectorySeparatorChar -ne '/' -or $IsMacOS) { return $Path }
     if ($Path -ceq '/etc/brave/policies/managed/BraveDebloater.json' -and -not $ConfirmDestination) {
         # A restore authorizes this exact system path without an explicit -PolicyPath.
-        if ($ForWrite -and -not (Test-PathIsUnderDirectory -Path $Path -Directory '/' -RejectLinks)) {
-            throw "The system policy path '$Path' contains a link. Inspect its destination and pass the real file with -PolicyPath."
-        }
+        if (-not $ReadOnly) { Assert-LinuxPolicyWritePath -Path $Path }
         return $Path
     }
 
     # Pin a custom policy file for the whole run, including its backup. -m also supports a new file.
     $resolved = @(& /usr/bin/realpath -m -- $Path)
-    if ($LASTEXITCODE -ne 0 -or $resolved.Count -ne 1 -or -not (Test-PathIsUnderDirectory -Path $resolved[0] -Directory '/' -RejectLinks)) {
+    if ($LASTEXITCODE -ne 0 -or $resolved.Count -ne 1) {
         throw "Could not resolve Linux policy file '$Path'. Pass its real file with -PolicyPath."
     }
+    Assert-LinuxPolicyWritePath -Path $resolved[0]
     return $resolved[0]
 }
 

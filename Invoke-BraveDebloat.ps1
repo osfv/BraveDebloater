@@ -302,7 +302,7 @@ try {
         Write-Warning '-ExportPolicyPath only writes the export file. -Apply was ignored and the policy target was not changed.'
     }
     $writesPolicyTarget = $applyChanges -and -not $exportRequested
-    $policyTarget = Get-PolicyTarget -PlatformName $platformName -ScopeName $Scope -OverridePath $PolicyPath -UserSid $UserSid -Channel $Channel -Apply:$writesPolicyTarget -ReadOnly:(-not $writesPolicyTarget)
+    $policyTarget = Get-PolicyTarget -PlatformName $platformName -ScopeName $Scope -OverridePath $PolicyPath -UserSid $UserSid -Channel $Channel -Apply:$writesPolicyTarget -ReadOnly:$exportRequested
     if ($policyTarget.Kind -eq 'MobileMDM' -and $writesPolicyTarget) {
         throw "$platformName policies require MDM deployment. This script can list or export the selected policies, but it cannot apply them on-device."
     }
@@ -415,6 +415,9 @@ try {
 
     if ($IncludeProfilePreferences -and $applyChanges -and $NoBackup) {
         throw 'Profile preference cleanup requires backups. Remove -NoBackup, or omit -IncludeProfilePreferences and apply policy-only changes.'
+    }
+    if ($IncludeProfilePreferences -and -not [string]::IsNullOrWhiteSpace($ProfileRoot)) {
+        Assert-UnixProfileWriteRoot -Root $ProfileRoot
     }
 
     $obsoletePolicyNames = New-Object System.Collections.Generic.List[string]
