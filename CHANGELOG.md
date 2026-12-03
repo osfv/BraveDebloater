@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Undo now asks whether to keep or replace each differing profile when you restore a v0.9.4 or older backup in a terminal. Press Enter to keep your current settings. Before replacement, Undo saves a recovery copy and prints its path. The completion message reports skipped files. Unattended runs can still opt into replacement with `-RestoreLegacyProfileFiles`.
+
 ## 0.10.0 - 2026-12-03
 
 - On macOS, current-user runs now apply only selected policies that Brave accepts at the Recommended level. All 13 Standard policies require a configuration profile. Exports target Stable by default. Use `-Channel Beta` or `-Channel Nightly` for those channels.

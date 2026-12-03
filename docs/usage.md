@@ -197,7 +197,11 @@ Keep the backup JSON and its `profile-files/` tree together. You can move the wh
 
 When running profile cleanup or undo with `sudo`, pass the real profile directory if your usual path contains a symlink. If an earlier backup recorded that link, pass its real directory with `-ProfileRoot` while the link still points there. Undo checks the recorded root and its files before changing policies.
 
-Older backups lack a list of changed preferences. Undo restores their policies and skips any `Preferences` file that differs from its saved copy. To recover whole files from an older backup, preview the same undo command with `-RestoreLegacyProfileFiles`. Review the paths, close Brave, then add `-Apply`. This replaces each listed file with its saved copy and discards later edits to that file.
+Backups from v0.9.4 and earlier store whole `Preferences` files. Close Brave and run Undo with `-Apply` in a terminal. For each profile whose current settings differ from its saved copy, Undo shows the path and asks you to **Keep** or **Replace**. Press Enter to keep the current file, or enter `R` to replace it with the file from the backup. Either choice restores the eligible policies.
+
+Before replacing a file, Undo saves its current contents beside the backup JSON and prints the recovery path. To recover those settings later, close Brave and copy the recovery file back to the corresponding profile as `Preferences`.
+
+Previews show the plan without prompting. Unattended runs keep current profile files by default. To replace all differing legacy files in a script, preview with `-RestoreLegacyProfileFiles`, then add `-Apply` when you are ready.
 
 ## Machine-wide mode
 

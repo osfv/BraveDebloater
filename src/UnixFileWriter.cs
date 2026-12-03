@@ -31,6 +31,7 @@ namespace BraveDebloater
         [DllImport("libc", SetLastError = true)] private static extern int openat(SafeFileHandle dir, string path, int flags);
         [DllImport("libc", SetLastError = true)] private static extern int mkdirat(SafeFileHandle dir, string path, uint mode);
         [DllImport("libc", SetLastError = true)] private static extern int renameat(SafeFileHandle from, string oldName, SafeFileHandle to, string newName);
+        [DllImport("libc", SetLastError = true)] private static extern int linkat(SafeFileHandle from, string oldName, SafeFileHandle to, string newName, int flags);
         [DllImport("libc", SetLastError = true)] private static extern int unlinkat(SafeFileHandle dir, string name, int flags);
         [DllImport("libc", SetLastError = true)] private static extern int fchmod(SafeFileHandle fd, uint mode);
         [DllImport("libc", SetLastError = true)] private static extern int fchown(SafeFileHandle fd, uint uid, uint gid);
@@ -114,16 +115,41 @@ namespace BraveDebloater
             using (OpenParent(root, root)) { }
         }
 
+        public static byte[] ReadProfileBytes(string path, string root)
+        {
+            using (var dir = OpenParent(root, Path.GetDirectoryName(path)))
+            using (var file = Handle(openat(dir, Path.GetFileName(path), ReadFlags), path))
+            {
+                if ((Stat(file).Mode & TypeMask) != Regular) throw new IOException("Expected a regular file: " + path);
+                using (var stream = new FileStream(file, FileAccess.Read))
+                using (var copy = new MemoryStream())
+                {
+                    stream.CopyTo(copy);
+                    return copy.ToArray();
+                }
+            }
+        }
+
+        public static void CreatePrivateCopy(string path, byte[] bytes)
+        {
+            WriteFile(path, Path.GetDirectoryName(path), null, null, bytes);
+        }
+
         public static void Write(string path, string root, string content, Encoding encoding)
+        {
+            WriteFile(path, root, content, encoding, null);
+        }
+
+        private static void WriteFile(string path, string root, string content, Encoding encoding, byte[] recoveryBytes)
         {
             string parent = Path.GetDirectoryName(path), name = Path.GetFileName(path);
             using (var dir = OpenParent(root, parent))
             {
-                int sourceFd = openat(dir, name, ReadFlags);
-                if (sourceFd < 0 && Marshal.GetLastWin32Error() != 2) throw Error(path);
+                int sourceFd = recoveryBytes == null ? openat(dir, name, ReadFlags) : -1;
+                if (recoveryBytes == null && sourceFd < 0 && Marshal.GetLastWin32Error() != 2) throw Error(path);
                 using (var source = new SafeFileHandle((IntPtr)sourceFd, true))
                 {
-                    if (source.IsInvalid && !String.IsNullOrEmpty(root)) throw new FileNotFoundException("Missing profile file.", path);
+                    if (source.IsInvalid && recoveryBytes == null && !String.IsNullOrEmpty(root)) throw new FileNotFoundException("Missing profile file.", path);
                     var original = source.IsInvalid ? default(Status) : Stat(source);
                     if (!source.IsInvalid && (original.Mode & TypeMask) != Regular) throw new IOException("Expected a regular file: " + path);
                     string stageName = ".bravedebloater-" + Guid.NewGuid().ToString("N");
@@ -144,7 +170,7 @@ namespace BraveDebloater
                                 finally { acl_free(noEntries); }
                             }
 
-                            uint mode = source.IsInvalid ? 438u : 384u; // 0666 minus umask for new files, 0600 for replacements
+                            uint mode = source.IsInvalid && recoveryBytes == null ? 438u : 384u; // 0666 minus umask for new ordinary files, otherwise 0600
                             int createFlags = Mac ? 0x1000a01 : 0x800c1; // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
                             using (var output = Handle(CreateAt(stage, "content", createFlags, mode, 0, 0, 0, 0, mode), path))
                             {
@@ -152,6 +178,16 @@ namespace BraveDebloater
                                 {
                                     using (var stream = new FileStream(output, FileAccess.Write))
                                     {
+                                        if (recoveryBytes != null)
+                                        {
+                                            if (fchmod(output, mode) != 0 || (Stat(output).Mode & 511) != mode)
+                                                throw new IOException("Could not restrict the recovery file to its owner: " + path);
+                                            stream.Write(recoveryBytes, 0, recoveryBytes.Length);
+                                            stream.Flush(true);
+                                            // Publish the completed, private copy without replacing an existing entry.
+                                            if (linkat(stage, "content", dir, name, 0) != 0) throw Error("Saving recovery copy " + path);
+                                            return;
+                                        }
                                         using (var writer = new StreamWriter(stream, encoding, 4096, true)) writer.Write(content);
                                         if (!source.IsInvalid) CopyAccess(source, original, output);
                                         else if (Mac)

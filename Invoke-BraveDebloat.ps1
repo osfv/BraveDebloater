@@ -159,9 +159,6 @@ try {
                 Write-Step 'Undo dry-run complete. No files or policies were restored. Rerun with -Apply to restore the backup.'
             }
         }
-        else {
-            Write-Step 'Undo complete. Restart Brave, then open brave://policy to check the restored policies.'
-        }
         return
     }
 
