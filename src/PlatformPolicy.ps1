@@ -214,6 +214,7 @@ function Get-PolicyTarget {
             if ($Apply -and -not $ReadOnly -and [string]::IsNullOrWhiteSpace($OverridePath) -and -not (Test-IsAdministrator)) {
                 throw "Linux managed policies are written to '$path' and need root. Rerun the command with sudo, or use -PolicyPath to write a test file somewhere you can access."
             }
+            $path = Resolve-LinuxPolicyPath -Path $path -ForWrite:($Apply -and -not $ReadOnly)
             return [pscustomobject]@{ Platform = $PlatformName; Kind = 'JsonFile'; Path = $path }
         }
         'macOS' {
@@ -364,6 +365,26 @@ function Assert-PolicyOutputPath {
     if (-not [string]::IsNullOrEmpty($conflict)) {
         throw "-$ParameterName '$Path' $conflict. Writing it would replace Brave policies without a backup. Choose a file somewhere else. No changes were made."
     }
+}
+
+function Resolve-LinuxPolicyPath {
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$ForWrite, [switch]$ConfirmDestination)
+
+    if ([IO.Path]::DirectorySeparatorChar -ne '/' -or $IsMacOS) { return $Path }
+    if ($Path -ceq '/etc/brave/policies/managed/BraveDebloater.json' -and -not $ConfirmDestination) {
+        # A restore authorizes this exact system path without an explicit -PolicyPath.
+        if ($ForWrite -and -not (Test-PathIsUnderDirectory -Path $Path -Directory '/' -RejectLinks)) {
+            throw "The system policy path '$Path' contains a link. Inspect its destination and pass the real file with -PolicyPath."
+        }
+        return $Path
+    }
+
+    # Pin a custom policy file for the whole run, including its backup. -m also supports a new file.
+    $resolved = @(& /usr/bin/realpath -m -- $Path)
+    if ($LASTEXITCODE -ne 0 -or $resolved.Count -ne 1 -or -not (Test-PathIsUnderDirectory -Path $resolved[0] -Directory '/' -RejectLinks)) {
+        throw "Could not resolve Linux policy file '$Path'. Pass its real file with -PolicyPath."
+    }
+    return $resolved[0]
 }
 
 function Get-ManagedPolicyJson {

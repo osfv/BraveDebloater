@@ -261,7 +261,8 @@ function Set-TextFileContent {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Content,
-        [System.Text.Encoding]$Encoding = $null
+        [System.Text.Encoding]$Encoding = $null,
+        [string]$ProfileRoot
     )
 
     # Brave and most policy readers expect UTF-8 without a byte order mark. Windows PowerShell 5.1
@@ -272,26 +273,19 @@ function Set-TextFileContent {
 
     $fullPath = Get-FullFileSystemPath -Path $Path
     $directory = Split-Path -Parent $fullPath
-    New-DirectoryLiteral -Path $directory
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
+        if (-not ('BraveDebloater.UnixFileWriter' -as [type])) {
+            Add-Type -LiteralPath (Join-Path $PSScriptRoot 'UnixFileWriter.cs') -ErrorAction Stop
+        }
+        if ($ProfileRoot) { $ProfileRoot = Get-FullFileSystemPath $ProfileRoot }
+        [BraveDebloater.UnixFileWriter]::Write($fullPath, $ProfileRoot, $Content, $Encoding)
+        return
+    }
 
-    $tempDirectory = if ([string]::IsNullOrWhiteSpace($directory)) { '.' } else { $directory }
-    $tempPath = Join-Path $tempDirectory ('.{0}.tmp' -f [guid]::NewGuid().ToString('N'))
-    $preserveUnixMetadata = [System.IO.Path]::DirectorySeparatorChar -eq '/' -and [System.IO.File]::Exists($fullPath)
+    if (-not $ProfileRoot) { New-DirectoryLiteral -Path $directory }
+    $tempPath = Join-Path $directory ('.{0}.tmp' -f [guid]::NewGuid().ToString('N'))
     try {
-        if ($preserveUnixMetadata) {
-            # Start with the original permissions before writing private profile data to the temporary file.
-            & /bin/cp -p $fullPath $tempPath
-            if ($LASTEXITCODE -ne 0) { throw "Could not preserve permissions for '$fullPath'. The original file was kept." }
-        }
         [System.IO.File]::WriteAllText($tempPath, $Content, $Encoding)
-        if ($preserveUnixMetadata) {
-            # cp may succeed when it cannot preserve ownership. Check after writing, before the atomic rename.
-            $statArgs = if ($IsMacOS) { '-f', '%u:%g:%Lp' } else { '-c', '%u:%g:%a' }
-            $metadata = @(& /usr/bin/stat @statArgs $fullPath $tempPath)
-            if ($LASTEXITCODE -ne 0 -or $metadata.Count -ne 2 -or $metadata[0] -cne $metadata[1]) {
-                throw "Could not preserve owner, group, and permissions for '$fullPath'. The original file was kept."
-            }
-        }
         Move-FileLiteral -SourcePath $tempPath -DestinationPath $fullPath
     }
     finally {
@@ -311,10 +305,6 @@ function Move-FileLiteral {
     # profile path containing '[' or ']' could land somewhere else. .NET file APIs are always literal.
     # File.Replace keeps the swap atomic on the same volume; fall back to an overwrite copy elsewhere.
     if ([System.IO.File]::Exists($DestinationPath)) {
-        if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
-            [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
-            return
-        }
         try {
             [System.IO.File]::Replace($SourcePath, $DestinationPath, [NullString]::Value)
             return
@@ -391,12 +381,13 @@ function Set-JsonFileContent {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)]$Object,
-        [int]$Depth = 20
+        [int]$Depth = 20,
+        [string]$ProfileRoot
     )
 
     Assert-JsonSerializationDepth -Value $Object -Depth $Depth
     $json = ConvertTo-Json -InputObject $Object -Depth $Depth
-    Set-TextFileContent -Path $Path -Content ($json + [Environment]::NewLine)
+    Set-TextFileContent -Path $Path -Content ($json + [Environment]::NewLine) -ProfileRoot $ProfileRoot
 }
 
 function Get-BraveProcess {

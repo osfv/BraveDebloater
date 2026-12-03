@@ -69,16 +69,24 @@ function Get-ProfileRestorePlan {
     $target = [string]$ProfileFile.originalPath
     try {
         $originalText = Get-Utf8FileContent -Path $Source
-        $currentText = Get-Utf8FileContent -Path $target
-        if (-not $originalText.TrimStart().StartsWith('{') -or -not $currentText.TrimStart().StartsWith('{')) { throw 'Expected JSON objects.' }
+        if (-not $originalText.TrimStart().StartsWith('{')) { throw 'Expected a JSON object in the saved copy.' }
         $original = ConvertFrom-JsonText -Json $originalText
-        $current = ConvertFrom-JsonText -Json $currentText
-        if ($null -eq $ProfileFile.PSObject.Properties['changedPreferences']) {
+        $legacy = $null -eq $ProfileFile.PSObject.Properties['changedPreferences']
+        try { $currentText = Get-Utf8FileContent -Path $target }
+        catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+            if ($legacy) { throw }
+            $currentText = $null
+        }
+        if ($null -ne $currentText) {
+            if (-not $currentText.TrimStart().StartsWith('{')) { throw 'Expected a JSON object in the live file.' }
+            $current = ConvertFrom-JsonText -Json $currentText
+        }
+        if ($legacy) {
             # A later edit to an unselected feature can also match its debloat value.
             $content = if (-not [string]::Equals($originalText, $currentText, [StringComparison]::Ordinal)) { $originalText }
             return [pscustomobject]@{ Path = $target; Before = $currentText; Content = $content; Legacy = $true }
         }
-        if ((Test-JsonDatesMayChange) -and ((Test-JsonValueContainsDate $original) -or (Test-JsonValueContainsDate $current))) {
+        if ($null -ne $currentText -and (Test-JsonDatesMayChange) -and ((Test-JsonValueContainsDate $original) -or (Test-JsonValueContainsDate $current))) {
             throw 'Use PowerShell 7.5 or newer to preserve date strings.'
         }
     }
@@ -93,6 +101,7 @@ function Get-ProfileRestorePlan {
         $path = Get-RequiredPropertyValue -Object $patch -Name path -Context 'Profile backup patch'
         if ($Manifest.profilePreferencePatches.path -cnotcontains $path -or $path -match 'shield') { throw "Unrecognized profile backup preference '$path'." }
         $applied = Get-RequiredPropertyValue -Object $patch -Name value -Context 'Profile backup patch'
+        if ($null -eq $currentText) { continue }
         $before = Get-JsonPathResult -Object $original -Path $path
         $now = Get-JsonPathResult -Object $current -Path $path
         if ($before.blocked -or -not $now.exists -or -not (Test-JsonValuesEqual $now.value $applied)) { continue }
@@ -331,7 +340,7 @@ function Invoke-ProfilePreferenceCleanup {
             if (-not (Test-PathIsUnderDirectory $file $Root -RejectLinks) -or (Get-Utf8FileContent $file) -cne $raw -or (Test-BraveUsingProfileRoot $Root)) {
                 throw "Profile '$file' changed or opened during cleanup. Close Brave and retry."
             }
-            Set-JsonFileContent -Path $file -Object $json -Depth 100
+            Set-JsonFileContent -Path $file -Object $json -Depth 100 -ProfileRoot $Root
             Write-Step "Updated profile preferences in $file."
             if ($null -ne $UpdatedFiles) {
                 [void]$UpdatedFiles.Add($file)

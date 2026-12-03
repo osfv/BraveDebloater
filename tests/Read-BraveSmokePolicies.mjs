@@ -17,7 +17,7 @@ const browser = spawn(executable, [
 ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
 const closed = once(browser, 'close');
 const deadline = AbortSignal.timeout(20000);
-deadline.addEventListener('abort', () => browser.kill(), { once: true });
+deadline.addEventListener('abort', () => browser.kill('SIGKILL'), { once: true });
 let socket;
 try {
   const lines = createInterface({ input: browser.stderr });
@@ -57,12 +57,8 @@ try {
     await delay(100, undefined, { signal: deadline });
   }
 } finally {
-  if (socket?.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify({ id: 0, method: 'Browser.close' }));
-    socket.close();
-  } else {
-    browser.kill();
-  }
+  socket?.close();
+  browser.kill();
   await closed;
   await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

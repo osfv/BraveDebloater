@@ -82,11 +82,13 @@ sudo pwsh ./Invoke-BraveDebloat.ps1 -Apply
 sudo pwsh ./Invoke-BraveDebloat.ps1 -UndoFromBackup Latest -Apply
 ```
 
-On macOS, Wallet, Rewards, and the other Standard policies require a configuration profile. Export the policies for your chosen preset, then open the file and install it in System Settings > General > Device Management. It applies to every user of that Brave channel. Remove the profile there to undo.
+On macOS, Wallet, Rewards, and the other Standard policies require a configuration profile. The export defaults to Brave Stable. Add `-Channel Beta` or `-Channel Nightly` if you use that channel.
 
 ```powershell
 ./Invoke-BraveDebloat.ps1 -Preset Standard -ExportPolicyPath ./brave.mobileconfig
 ```
+
+Open the exported file and install it in System Settings > General > Device Management. It applies to every user of the selected channel. Remove the profile there to undo.
 
 **4. Restart Brave.** Open `brave://policy` to see the policies that loaded.
 

@@ -176,9 +176,9 @@ $backupPath = New-Backup -Directory (Join-Path $TempRoot 'Backups') -ScopeName C
 function Invoke-InterruptedCleanup {
     $writer = (Get-Command Set-JsonFileContent).ScriptBlock
     function Set-JsonFileContent {
-        param($Path, $Object, [int]$Depth = 20)
+        param($Path, $Object, [int]$Depth = 20, $ProfileRoot)
         if ($Path -eq $secondProfile) { throw 'Injected second profile write failure' }
-        & $writer -Path $Path -Object $Object -Depth $Depth
+        & $writer -Path $Path -Object $Object -Depth $Depth -ProfileRoot $ProfileRoot
     }
     Invoke-ProfilePreferenceCleanup -Root $profileRoot -Manifest $manifest -BackupPath $backupPath -SelectedFeatureIds Rewards -UseFeatureFilter -DoApply
 }
@@ -194,6 +194,28 @@ foreach ($file in $backup.profileFiles) {
 }
 Restore-RegistryBackup -BackupPath $backupPath -Manifest $manifest -ProfileRoot $profileRoot -AllowedPolicyPath $policyPath -DoApply *> $null
 if ((Get-Utf8FileContent -Path $firstProfile) -cne $original) { throw 'Interrupted cleanup could not be restored.' }
+
+# A deleted profile stays deleted while undo restores the policy and the surviving profile.
+$deletedRoot = Join-Path $TempRoot 'DeletedProfileTest'
+$survivingFile = Join-Path $deletedRoot 'Default/Preferences'
+$deletedFile = Join-Path $deletedRoot 'Profile 1/Preferences'
+$deletedPolicy = Join-Path $TempRoot 'deleted-profile-policy.json'
+$deletedBackups = Join-Path $TempRoot 'DeletedProfileBackups'
+foreach ($file in @($survivingFile, $deletedFile)) { Set-TextFileContent $file $original }
+& $scriptPath -Platform Linux -OnlyFeature Rewards -IncludeProfilePreferences -Apply -ProfileRoot $deletedRoot -PolicyPath $deletedPolicy -BackupDirectory $deletedBackups *> $null
+[IO.File]::Delete($deletedFile)
+[IO.Directory]::Delete((Split-Path -Parent $deletedFile))
+$undoDeleted = @{ UndoFromBackup = 'Latest'; BackupDirectory = $deletedBackups; ProfileRoot = $deletedRoot; PolicyPath = $deletedPolicy }
+foreach ($apply in @($false, $true)) {
+    $output = & $scriptPath @undoDeleted -Apply:$apply *>&1 | Out-String -Width 4096
+    if (-not $output.Contains("Skipping missing profile file '$deletedFile'.") -or (Test-Path -LiteralPath (Split-Path -Parent $deletedFile))) {
+        throw 'Undo must report the missing profile and keep its folder deleted.'
+    }
+    if ([bool](Get-JsonFileContent $deletedPolicy).PSObject.Properties['BraveRewardsDisabled'] -eq $apply -or
+        (Get-JsonFileContent $survivingFile).brave.rewards.enabled -ne $apply) {
+        throw "Unexpected surviving policy or profile after undo with -Apply:$apply."
+    }
+}
 
 # Undo a moved backup without losing a later edit to another key, or to one of the recorded keys.
 $portableRoot = Join-Path $TempRoot 'PortableProfiles'
@@ -384,8 +406,60 @@ try {
 }
 finally { Pop-Location }
 
-# Restore must not treat differently cased sibling paths as trusted on case-sensitive systems.
 if ((Get-Variable -Name IsLinux -Scope Global -ErrorAction SilentlyContinue) -and $IsLinux) {
+    $realPolicy = Join-Path $TempRoot 'linked-policy-source.json'
+    $policyLink = Join-Path $TempRoot 'linked-policy.json'
+    $linkBackups = Join-Path $TempRoot 'linked-policy-backups'
+    Set-TextFileContent $realPolicy '{"Other":"keep"}'
+    New-Item -ItemType SymbolicLink -Path $policyLink -Target $realPolicy | Out-Null
+    & $scriptPath -Platform Linux -OnlyFeature Rewards -PolicyPath $policyLink -BackupDirectory $linkBackups -Apply *> $null
+    $linkBackup = (Get-ChildItem -LiteralPath $linkBackups -Filter 'BraveDebloater-*.json' -File).FullName
+    if ((Get-Item -LiteralPath $policyLink).LinkType -ne 'SymbolicLink' -or
+        (Get-JsonFileContent $linkBackup).registryPath -cne $realPolicy -or (Get-JsonFileContent $realPolicy).BraveRewardsDisabled -ne $true) {
+        throw 'Applying through a policy link did not update and back up the real file.'
+    }
+
+    $otherPolicy = Join-Path $TempRoot 'linked-policy-other.json'
+    Set-TextFileContent $otherPolicy '{"Other":"untouched"}'
+    [IO.File]::Delete($policyLink)
+    New-Item -ItemType SymbolicLink -Path $policyLink -Target $otherPolicy | Out-Null
+    $failure = ''
+    try { & $scriptPath -UndoFromBackup $linkBackup -PolicyPath $policyLink -Apply *> $null }
+    catch { $failure = $_.Exception.Message }
+    if ($failure -notlike '*selected policy link points to*' -or (Get-Utf8FileContent $otherPolicy) -cne '{"Other":"untouched"}') {
+        throw 'Undo accepted a policy link that had been redirected since apply.'
+    }
+    [IO.File]::Delete($policyLink)
+    New-Item -ItemType SymbolicLink -Path $policyLink -Target $realPolicy | Out-Null
+    & $scriptPath -UndoFromBackup $linkBackup -PolicyPath $policyLink -Apply *> $null
+    $restoredPolicy = Get-JsonFileContent $realPolicy
+    if ((Get-Item -LiteralPath $policyLink).LinkType -ne 'SymbolicLink' -or $restoredPolicy.Other -cne 'keep' -or $restoredPolicy.PSObject.Properties['BraveRewardsDisabled']) {
+        throw 'Undo through the policy link failed to preserve the link and restore the original settings.'
+    }
+
+    # Older backups recorded the link. Restoring those requires the caller to confirm the real file.
+    $legacyLinkBackup = Get-JsonFileContent $linkBackup
+    $legacyLinkBackup.registryPath = $policyLink
+    Set-JsonFileContent $linkBackup $legacyLinkBackup
+    Set-TextFileContent $realPolicy '{"BraveRewardsDisabled":true}'
+    $failure = ''
+    try { & $scriptPath -UndoFromBackup $linkBackup -PolicyPath $policyLink -Apply *> $null }
+    catch { $failure = $_.Exception.Message }
+    if ($failure -notlike '*inspect its destination*' -or (Get-JsonFileContent $realPolicy).BraveRewardsDisabled -ne $true) {
+        throw 'Undo accepted a legacy policy link without a confirmed destination.'
+    }
+    & $scriptPath -UndoFromBackup $linkBackup -PolicyPath $realPolicy -Apply *> $null
+    if ((Get-JsonFileContent $realPolicy).PSObject.Properties['BraveRewardsDisabled']) { throw 'Undo with a confirmed legacy link destination failed.' }
+
+    & {
+        function Test-PathIsUnderDirectory { return $false }
+        $failure = ''
+        try { Resolve-LinuxPolicyPath -Path '/etc/brave/policies/managed/BraveDebloater.json' -ForWrite | Out-Null }
+        catch { $failure = $_.Exception.Message }
+        if ($failure -notlike '*inspect its destination*') { throw 'Implicit system policy writes accepted a linked path.' }
+    }
+
+    # Restore must not treat differently cased sibling paths as trusted on case-sensitive systems.
     $outsideProfile = Join-Path (Join-Path $TempRoot 'profiles') 'Default/Preferences'
     $outsidePolicy = Join-Path $TempRoot 'Policies.json'
     $outsideBackup = Join-Path (Join-Path (Split-Path -Parent $backupPath) 'PROFILE-FILES') 'copy.bak'
@@ -750,6 +824,13 @@ if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
     $newStat = (Get-Item -LiteralPath $privateFile).UnixStat
     if (($newStat.Mode -band 4095) -ne 384 -or $newStat.UserId -ne $originalStat.UserId -or $newStat.GroupId -ne $originalStat.GroupId) { throw 'Rewriting a 0600 file changed its ownership or permissions.' }
     if ((Get-Utf8FileContent -Path $privateFile) -cne '{"changed":true}') { throw 'Rewriting a 0600 file did not replace its content.' }
+    & /bin/chmod 444 $privateFile
+    if ($LASTEXITCODE -ne 0) { throw 'Could not set up a read-only test file.' }
+    Set-TextFileContent -Path $privateFile -Content '{"readonly":true}' -ProfileRoot $TempRoot
+    if (((Get-Item -LiteralPath $privateFile).UnixStat.Mode -band 4095) -ne 292 -or (Get-Utf8FileContent $privateFile) -cne '{"readonly":true}') {
+        throw 'Atomic replacement of a read-only file must preserve its 0444 mode.'
+    }
+    if (@(Get-ChildItem -LiteralPath $modeDirectory -Force -Filter '.bravedebloater-*').Count) { throw 'The atomic writer left a staging directory.' }
 
     # The system policy file and the brave/policies/managed folders must be readable by the Brave user.
     $outerDirectory = Join-Path $modeDirectory 'etc'

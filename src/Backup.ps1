@@ -610,6 +610,26 @@ function Restore-RegistryBackup {
     }
 
     $backup = Get-JsonFileContent -Path $BackupPath
+    if ($backup.PSObject.Properties['policyKind'] -and $backup.policyKind -eq 'JsonFile' -and
+        $backup.PSObject.Properties['registryPath'] -and -not [string]::IsNullOrWhiteSpace($AllowedPolicyPath)) {
+        $selectedPath = Get-FullFileSystemPath -Path $AllowedPolicyPath
+        $AllowedPolicyPath = Resolve-LinuxPolicyPath -Path $selectedPath
+        if ($selectedPath -cne $AllowedPolicyPath) {
+            if (Test-AllowedPolicyPathMatches $backup.registryPath $selectedPath) {
+                throw "This backup records '$selectedPath', which contains a link. Inspect its destination and pass the real file with -PolicyPath. No policies were changed."
+            }
+            if (-not (Test-AllowedPolicyPathMatches $backup.registryPath $AllowedPolicyPath)) {
+                throw "The selected policy link points to '$AllowedPolicyPath'. This backup records '$($backup.registryPath)'. Pass the recorded file with -PolicyPath."
+            }
+        }
+        elseif (Test-ManagedPolicyPath -Path $backup.registryPath) {
+            # Older backups can name the link itself. Follow it only when the caller names its real destination.
+            $recorded = Get-FullFileSystemPath -Path $backup.registryPath
+            if ($recorded -cne $selectedPath -and (Resolve-LinuxPolicyPath -Path $recorded -ConfirmDestination) -ceq $selectedPath) {
+                $backup.registryPath = $selectedPath
+            }
+        }
+    }
     Assert-BackupObject -Backup $backup -Manifest $Manifest -BackupPath $BackupPath -ProfileRoot $ProfileRoot -AllowedPolicyPath $AllowedPolicyPath -AllowedUserPolicyPath $AllowedUserPolicyPath -DoApply:$DoApply
     $policyTarget = [pscustomobject]@{
         Platform = if ($backup.PSObject.Properties['platform']) { [string]$backup.platform } else { 'Windows' }
@@ -619,6 +639,9 @@ function Restore-RegistryBackup {
 
     if ($policyTarget.Kind -in @('JsonFile', 'MacOSPlist')) {
         $policyTarget.Path = Get-FullFileSystemPath -Path $policyTarget.Path
+    }
+    if ($policyTarget.Kind -eq 'JsonFile') {
+        $policyTarget.Path = Resolve-LinuxPolicyPath -Path $policyTarget.Path -ForWrite:$DoApply
     }
     # Refused for previews too, so a dry-run never promises a restore that -Apply would turn down.
     if ($policyTarget.Kind -eq 'MacOSPlist' -and (Test-MacOSManagedPreferencesPath -Path $policyTarget.Path)) {
@@ -686,6 +709,10 @@ function Restore-RegistryBackup {
     }
 
     foreach ($plan in $profilePlans) {
+        if ($null -eq $plan.Before) {
+            Write-Step "Skipping missing profile file '$($plan.Path)'."
+            continue
+        }
         if ($null -eq $plan.Content) {
             Write-Step "No matching profile changes to undo in $($plan.Path)."
             continue
@@ -704,7 +731,7 @@ function Restore-RegistryBackup {
             if (-not (Test-PathIsUnderDirectory $plan.Path $ProfileRoot -RejectLinks) -or
                 (Get-Utf8FileContent $plan.Path) -cne $plan.Before -or
                 (Test-BraveUsingProfileRoot (Split-Path -Parent (Split-Path -Parent $plan.Path)))) { throw "Profile file '$($plan.Path)' changed or opened during restore. Close Brave and retry." }
-            Set-TextFileContent -Path $plan.Path -Content $plan.Content
+            Set-TextFileContent -Path $plan.Path -Content $plan.Content -ProfileRoot $ProfileRoot
             if ($plan.Legacy) { Write-Step "Replaced the entire profile file '$($plan.Path)' with its saved copy." }
             else { Write-Step "Restored profile file $($plan.Path) (changed preferences only)." }
         }

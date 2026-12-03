@@ -193,7 +193,7 @@ Every apply run ends with the exact restore arguments for its backup, ready to p
 
 Restore validates the backup before it writes. Registry restores are limited to Brave policy keys, the recorded policy kind must match the recorded path (a Linux JSON backup only restores to the Linux managed file or your `-PolicyPath`, a macOS plist backup only to the managed plist or your `-PolicyPath`), and Linux JSON or macOS values are written back with the exact type the backup recorded. Profile file restores are limited to `Preferences` files under the selected `-ProfileRoot`; each backup keeps its own copies under `backups/profile-files/<backup-name>/`, and pruning only deletes copies inside the pruned backup's own folder.
 
-Keep the backup JSON and its `profile-files/` tree together. You can move the whole backup folder. Undo restores individual preferences whose values still match what that run set. Later changes, including edits to those preferences, stay in the profile. Undo rejects linked files or directories below the selected profile or backup root.
+Keep the backup JSON and its `profile-files/` tree together. You can move the whole backup folder. Undo restores individual preferences whose values still match what that run set. Later changes, including edits to those preferences, stay in the profile. If you delete a profile afterward, undo skips it and continues with the remaining profiles and policies. Undo rejects linked files or directories below the selected profile or backup root.
 
 Older backups lack a list of changed preferences. Undo restores their policies and skips any `Preferences` file that differs from its saved copy. To recover whole files from an older backup, preview the same undo command with `-RestoreLegacyProfileFiles`. Review the paths, close Brave, then add `-Apply`. This replaces each listed file with its saved copy and discards later edits to that file.
 
@@ -257,6 +257,8 @@ Examples:
 Use `.reg` for the Windows registry, `.json` for Linux or Android, `.plist` for a policy dictionary, and `.mobileconfig` for a macOS configuration profile. Export only writes the named output file and needs no elevation. Adding `-Apply` to an export has no effect on the policy target.
 
 Use `-PolicyPath` when testing, or when your managed Linux or macOS machine-wide policy file lives somewhere custom. It has no effect on Windows registry or macOS `defaults` targets, and the script says so. The path is recorded in full in backups, so a later restore matches even when you pass it as a relative path from another folder.
+
+On Linux, a custom policy path can be a symbolic link. Apply records its real destination. Undo accepts the same link while it still points there. For a linked system policy path, inspect the destination and name the real file with `-PolicyPath`. Use the real path when restoring older backups that recorded a link.
 
 ## Brave channels
 
