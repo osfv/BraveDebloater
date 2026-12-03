@@ -579,7 +579,18 @@ function New-LegacyProfileRecoveryCopy {
     if (-not (Test-PathIsUnderDirectory $livePath $root -RejectLinks)) { throw "Refusing linked profile path '$livePath'." }
     $directory = Split-Path -Parent (Get-FullFileSystemPath $BackupPath)
     $profile = [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($livePath)) -replace '[^a-zA-Z0-9._-]', '_'
-    $copy = Join-Path $directory ('Preferences-before-undo-{0}-{1}.bak' -f $profile.Substring(0, [Math]::Min(32, $profile.Length)), [guid]::NewGuid().ToString('N'))
+    $profile = $profile.Substring(0, [Math]::Min(32, $profile.Length))
+    $fileName = 'Preferences-before-undo-{0}-{1}.bak' -f $profile, [guid]::NewGuid().ToString('N')
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # MAX_PATH includes the terminating NUL. Keep a random stem even when the profile label must shrink.
+        $maxNameLength = 259 - $directory.TrimEnd('\').Length - 1
+        if ($maxNameLength -gt 4 -and $fileName.Length -gt $maxNameLength) {
+            $stem = [IO.Path]::GetRandomFileName().Substring(0, 8) + '-' + $profile
+            $stemLength = [Math]::Min($stem.Length, $maxNameLength - 4)
+            $fileName = $stem.Substring(0, $stemLength).TrimEnd('-') + '.bak'
+        }
+    }
+    $copy = Join-Path $directory $fileName
     $unix = [IO.Path]::DirectorySeparatorChar -eq [char]'/'
     if ($unix) {
         Initialize-UnixFileWriter
@@ -597,7 +608,7 @@ function New-LegacyProfileRecoveryCopy {
     finally { $reader.Dispose() }
 
     if ($unix) {
-        [BraveDebloater.UnixFileWriter]::CreatePrivateCopy($copy, $bytes)
+        $copy = [BraveDebloater.UnixFileWriter]::CreatePrivateCopy($copy, $bytes)
     }
     else {
         # A custom backup directory can be shared. Set a private ACL when the file is created.

@@ -17,6 +17,7 @@ namespace BraveDebloater
         // Darwin O_SEARCH, Linux O_PATH | O_DIRECTORY. Traversal does not require listing a directory.
         private static readonly int SearchFlags = Mac ? 0x41100000 : 0x280000 | (ArmOrPower ? 0x4000 : 0x10000);
         private static readonly int ReadFlags = NoFollow | (Mac ? 0x1000004 : 0x80800); // O_CLOEXEC | O_NONBLOCK
+        private static readonly int CreateFlags = Mac ? 0x1000a01 : 0x800c1; // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
         private const int Directory = 0x4000, Regular = 0x8000, TypeMask = 0xf000;
         private const int OwnerOnly = 448; // 0700
 
@@ -31,7 +32,8 @@ namespace BraveDebloater
         [DllImport("libc", SetLastError = true)] private static extern int openat(SafeFileHandle dir, string path, int flags);
         [DllImport("libc", SetLastError = true)] private static extern int mkdirat(SafeFileHandle dir, string path, uint mode);
         [DllImport("libc", SetLastError = true)] private static extern int renameat(SafeFileHandle from, string oldName, SafeFileHandle to, string newName);
-        [DllImport("libc", SetLastError = true)] private static extern int linkat(SafeFileHandle from, string oldName, SafeFileHandle to, string newName, int flags);
+        [DllImport("libc", SetLastError = true)] private static extern int fsync(SafeFileHandle fd);
+        [DllImport("libc", SetLastError = true)] private static extern int syncfs(SafeFileHandle fd);
         [DllImport("libc", SetLastError = true)] private static extern int unlinkat(SafeFileHandle dir, string name, int flags);
         [DllImport("libc", SetLastError = true)] private static extern int fchmod(SafeFileHandle fd, uint mode);
         [DllImport("libc", SetLastError = true)] private static extern int fchown(SafeFileHandle fd, uint uid, uint gid);
@@ -130,26 +132,83 @@ namespace BraveDebloater
             }
         }
 
-        public static void CreatePrivateCopy(string path, byte[] bytes)
+        private static void SecurePrivateDirectory(SafeFileHandle dir, string path)
         {
-            WriteFile(path, Path.GetDirectoryName(path), null, null, bytes);
+            var status = Stat(dir);
+            if (status.Uid != geteuid() || (status.Mode & (TypeMask | 511)) != (Directory | OwnerOnly))
+                throw new IOException("Could not verify the private directory for " + path);
+            if (Mac)
+            {
+                // Inherited Darwin ACLs can grant access through a mode-0700 directory.
+                var acl = acl_init(0);
+                if (acl == IntPtr.Zero) throw Error("Preparing a private ACL");
+                try { if (acl_set_fd(dir, acl) != 0) throw Error("Securing directory for " + path); }
+                finally { acl_free(acl); }
+            }
+        }
+
+        private static void SyncRecoveryDirectory(SafeFileHandle dir, SafeFileHandle file, string path)
+        {
+            // Search handles need no read permission during traversal. Linux cannot fsync an O_PATH fd.
+            using (var readable = new SafeFileHandle((IntPtr)openat(dir, ".", ReadFlags), true))
+            {
+                if (readable.IsInvalid && Marshal.GetLastWin32Error() != 13) throw Error("Opening directory for sync: " + path);
+                if (fsync(readable.IsInvalid ? dir : readable) == 0) return;
+                int error = Marshal.GetLastWin32Error();
+                // For Linux search-only directories (EBADF) or missing fsync support, flush the same filesystem.
+                if (Mac || !(error == 22 || error == 38 || error == 95 || (readable.IsInvalid && error == 9)))
+                    throw Error("Syncing recovery directory " + path);
+                if (syncfs(file) != 0) throw Error("Syncing recovery filesystem " + path);
+            }
+        }
+
+        public static string CreatePrivateCopy(string path, byte[] bytes)
+        {
+            string parent = Path.GetDirectoryName(path), name = Path.GetFileName(path);
+            string subdir = "undo-recovery-" + Guid.NewGuid().ToString("N");
+            string result = Path.Combine(parent, subdir, name);
+            using (var dir = OpenParent(parent, parent))
+            {
+                if (mkdirat(dir, subdir, OwnerOnly) != 0) throw Error("Creating recovery directory for " + path);
+                try
+                {
+                    using (var folder = Handle(openat(dir, subdir, ReadFlags), subdir))
+                    {
+                        SecurePrivateDirectory(folder, result);
+                        const uint mode = 384; // 0600
+                        using (var output = Handle(CreateAt(folder, name, CreateFlags, mode, 0, 0, 0, 0, mode), result))
+                        {
+                            try
+                            {
+                                if (fchmod(output, mode) != 0 || (Stat(output).Mode & 511) != mode)
+                                    throw new IOException("Could not restrict the recovery file to its owner: " + result);
+                                using (var stream = new FileStream(output, FileAccess.Write))
+                                {
+                                    stream.Write(bytes, 0, bytes.Length);
+                                    stream.Flush(true);
+                                    SyncRecoveryDirectory(folder, output, result);
+                                    SyncRecoveryDirectory(dir, output, parent);
+                                }
+                            }
+                            catch { unlinkat(folder, name, 0); throw; }
+                        }
+                    }
+                }
+                catch { unlinkat(dir, subdir, Mac ? 0x80 : 0x200); throw; } // AT_REMOVEDIR
+            }
+            return result;
         }
 
         public static void Write(string path, string root, string content, Encoding encoding)
         {
-            WriteFile(path, root, content, encoding, null);
-        }
-
-        private static void WriteFile(string path, string root, string content, Encoding encoding, byte[] recoveryBytes)
-        {
             string parent = Path.GetDirectoryName(path), name = Path.GetFileName(path);
             using (var dir = OpenParent(root, parent))
             {
-                int sourceFd = recoveryBytes == null ? openat(dir, name, ReadFlags) : -1;
-                if (recoveryBytes == null && sourceFd < 0 && Marshal.GetLastWin32Error() != 2) throw Error(path);
+                int sourceFd = openat(dir, name, ReadFlags);
+                if (sourceFd < 0 && Marshal.GetLastWin32Error() != 2) throw Error(path);
                 using (var source = new SafeFileHandle((IntPtr)sourceFd, true))
                 {
-                    if (source.IsInvalid && recoveryBytes == null && !String.IsNullOrEmpty(root)) throw new FileNotFoundException("Missing profile file.", path);
+                    if (source.IsInvalid && !String.IsNullOrEmpty(root)) throw new FileNotFoundException("Missing profile file.", path);
                     var original = source.IsInvalid ? default(Status) : Stat(source);
                     if (!source.IsInvalid && (original.Mode & TypeMask) != Regular) throw new IOException("Expected a regular file: " + path);
                     string stageName = ".bravedebloater-" + Guid.NewGuid().ToString("N");
@@ -158,43 +217,22 @@ namespace BraveDebloater
                     {
                         using (var stage = Handle(openat(dir, stageName, ReadFlags), stageName))
                         {
-                            var status = Stat(stage);
-                            if (status.Uid != geteuid() || (status.Mode & (TypeMask | 511)) != (Directory | OwnerOnly))
-                                throw new IOException("Could not verify the private staging directory for " + path);
-                            if (Mac)
-                            {
-                                // An inherited Darwin ACL can grant access even to a mode-0700 directory.
-                                var noEntries = acl_init(0);
-                                if (noEntries == IntPtr.Zero) throw Error("Preparing a private staging ACL");
-                                try { if (acl_set_fd(stage, noEntries) != 0) throw Error("Securing the staging directory"); }
-                                finally { acl_free(noEntries); }
-                            }
+                            SecurePrivateDirectory(stage, path);
 
-                            uint mode = source.IsInvalid && recoveryBytes == null ? 438u : 384u; // 0666 minus umask for new ordinary files, otherwise 0600
-                            int createFlags = Mac ? 0x1000a01 : 0x800c1; // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
-                            using (var output = Handle(CreateAt(stage, "content", createFlags, mode, 0, 0, 0, 0, mode), path))
+                            uint mode = source.IsInvalid ? 438u : 384u; // 0666 minus umask for new files, 0600 for replacements
+                            using (var output = Handle(CreateAt(stage, "content", CreateFlags, mode, 0, 0, 0, 0, mode), path))
                             {
                                 try
                                 {
                                     using (var stream = new FileStream(output, FileAccess.Write))
                                     {
-                                        if (recoveryBytes != null)
-                                        {
-                                            if (fchmod(output, mode) != 0 || (Stat(output).Mode & 511) != mode)
-                                                throw new IOException("Could not restrict the recovery file to its owner: " + path);
-                                            stream.Write(recoveryBytes, 0, recoveryBytes.Length);
-                                            stream.Flush(true);
-                                            // Publish the completed, private copy without replacing an existing entry.
-                                            if (linkat(stage, "content", dir, name, 0) != 0) throw Error("Saving recovery copy " + path);
-                                            return;
-                                        }
                                         using (var writer = new StreamWriter(stream, encoding, 4096, true)) writer.Write(content);
                                         if (!source.IsInvalid) CopyAccess(source, original, output);
                                         else if (Mac)
                                         {
                                             // A new file must inherit its ACL from the destination, not the private stage.
                                             string aclName = stageName + ".acl";
-                                            using (var template = Handle(CreateAt(dir, aclName, createFlags, mode, 0, 0, 0, 0, mode), aclName))
+                                            using (var template = Handle(CreateAt(dir, aclName, CreateFlags, mode, 0, 0, 0, 0, mode), aclName))
                                             {
                                                 if (unlinkat(dir, aclName, 0) != 0) throw Error("Removing the empty ACL template");
                                                 CopyAccess(template, Stat(template), output);
