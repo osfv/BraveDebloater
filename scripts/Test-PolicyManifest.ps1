@@ -269,17 +269,19 @@ foreach ($policyName in $policies.Keys) {
     if ($policy.type -eq 'Json' -and $policy.value -isnot [System.Collections.IList] -and $policy.value -isnot [System.Management.Automation.PSCustomObject]) {
         throw "Policy '$policyName' is Json but does not contain an array or object."
     }
-    if ($null -ne $policy.PSObject.Properties['mandatoryOnly'] -and $policy.mandatoryOnly -isnot [bool]) {
-        throw "Policy '$policyName' has a non-boolean mandatoryOnly value."
-    }
 }
 
 $autofill = $policies['AutofillSettings']
 if ($null -eq $autofill -or $autofill.type -ne 'Json' -or $autofill.value -isnot [System.Collections.IList] -or $autofill.value.Count -ne 1 -or $autofill.value[0].url_pattern -cne '*' -or ($autofill.value[0].blocked_types -join ',') -cne 'contact_info,payments') {
     throw 'AutofillSettings must block only contact_info and payments on all sites using a structured rule.'
 }
-if ($null -eq $autofill.PSObject.Properties['mandatoryOnly'] -or $autofill.mandatoryOnly -ne $true) {
-    throw 'AutofillSettings must be marked mandatoryOnly: Brave rejects it as a recommended policy, the level macOS current-user runs write.'
+$macSupport = $manifest.macOSPolicySupport
+$macNames = @($macSupport.recommended) + @($macSupport.unsupported)
+if ($macSupport.unsupported -notcontains 'BackgroundModeEnabled' -or @($macNames | Select-Object -Unique).Count -ne $macNames.Count) {
+    throw 'Check macOS policy support. BackgroundModeEnabled requires Windows or Linux, and each name must appear only once.'
+}
+foreach ($name in $macNames) {
+    if (-not $policies.ContainsKey([string]$name)) { throw "Unknown policy '$name' in macOSPolicySupport." }
 }
 foreach ($legacyAutofill in @('AutofillCreditCardEnabled', 'AutofillAddressEnabled')) {
     if ($deprecatedPolicyNames -notcontains $legacyAutofill) { throw "Missing deprecated Autofill policy '$legacyAutofill' for backup compatibility." }

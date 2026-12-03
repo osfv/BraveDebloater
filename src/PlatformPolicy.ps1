@@ -175,13 +175,22 @@ function Get-RegistryBasePath {
         }
     }
 
-    if ($ScopeName -eq 'LocalMachine' -and -not $ReadOnly) {
+    if ($Apply -and $ScopeName -eq 'LocalMachine' -and -not $ReadOnly) {
         if (-not (Test-IsAdministrator)) {
             throw 'LocalMachine scope needs an elevated PowerShell session. Use -Scope CurrentUser, or reopen PowerShell as administrator/root and run the command again.'
         }
     }
 
     return (Get-RegistryPolicyPath -ScopeName $ScopeName -UserSid $UserSid)
+}
+
+function Get-MacOSPolicyDomain {
+    param([ValidateSet('Stable', 'Beta', 'Nightly')][string[]]$Channel = @('Stable', 'Beta', 'Nightly'))
+
+    foreach ($name in $Channel) {
+        if ($name -eq 'Stable') { 'com.brave.Browser' }
+        else { 'com.brave.Browser.' + $name.ToLowerInvariant() }
+    }
 }
 
 function Get-PolicyTarget {
@@ -191,7 +200,8 @@ function Get-PolicyTarget {
         [string]$OverridePath,
         [string]$UserSid,
         [switch]$Apply,
-        [switch]$ReadOnly
+        [switch]$ReadOnly,
+        [ValidateSet('Stable', 'Beta', 'Nightly')][string]$Channel = 'Stable'
     )
 
     switch ($PlatformName) {
@@ -204,17 +214,19 @@ function Get-PolicyTarget {
             if ($Apply -and -not $ReadOnly -and [string]::IsNullOrWhiteSpace($OverridePath) -and -not (Test-IsAdministrator)) {
                 throw "Linux managed policies are written to '$path' and need root. Rerun the command with sudo, or use -PolicyPath to write a test file somewhere you can access."
             }
+            $path = Resolve-LinuxPolicyPath -Path $path -ReadOnly:$ReadOnly
             return [pscustomobject]@{ Platform = $PlatformName; Kind = 'JsonFile'; Path = $path }
         }
         'macOS' {
+            $domain = Get-MacOSPolicyDomain -Channel $Channel
             if ($ScopeName -eq 'LocalMachine') {
-                $path = if ([string]::IsNullOrWhiteSpace($OverridePath)) { '/Library/Managed Preferences/com.brave.Browser.plist' } else { Get-FullFileSystemPath -Path $OverridePath }
+                $path = if ([string]::IsNullOrWhiteSpace($OverridePath)) { "/Library/Managed Preferences/$domain.plist" } else { Get-FullFileSystemPath -Path $OverridePath }
                 if ($Apply -and -not $ReadOnly -and (Test-MacOSManagedPreferencesPath -Path $path)) {
                     throw (Get-MacOSManagedPolicyMessage -Path $path)
                 }
-                return [pscustomobject]@{ Platform = $PlatformName; Kind = 'MacOSPlist'; Path = $path }
+                return [pscustomobject]@{ Platform = $PlatformName; Kind = 'MacOSPlist'; Path = $path; Domain = $domain }
             }
-            return [pscustomobject]@{ Platform = $PlatformName; Kind = 'MacOSDefaults'; Path = 'com.brave.Browser' }
+            return [pscustomobject]@{ Platform = $PlatformName; Kind = 'MacOSDefaults'; Path = $domain; Domain = $domain }
         }
         default {
             return [pscustomobject]@{ Platform = $PlatformName; Kind = 'MobileMDM'; Path = 'MDM profile' }
@@ -249,22 +261,21 @@ function Get-MacOSManagedPolicyMessage {
     )
 
     if ($Restore) {
-        return "This backup targets $Path, which macOS only fills from a configuration profile, so it was not restored and nothing was changed. To undo machine-wide policies, remove the BraveDebloater Brave policies profile in System Settings > General > Device Management."
+        return "This backup targets $Path, which macOS only fills from a configuration profile, so it was not restored and nothing was changed. To undo machine-wide BraveDebloater policies, remove the profile for the matching Brave channel in System Settings > General > Device Management."
     }
     return "macOS only keeps machine-wide Brave policies from a configuration profile, so nothing was written to $Path. Rerun the same command without -Apply and add -ExportPolicyPath ./brave.mobileconfig, then open that file and install it in System Settings > General > Device Management. $(Get-ConfigurationProfileReplaceNote)"
 }
 
 function Get-MacOSUserProfilePolicyPath {
+    param([ValidateSet('Stable', 'Beta', 'Nightly')][string]$Channel = 'Stable')
     # A User-level configuration profile fills a per-user folder instead of the machine-wide plist.
     # Under sudo, report the account that ran sudo, not root.
     $userName = if (-not [string]::IsNullOrWhiteSpace($env:SUDO_USER)) { $env:SUDO_USER } else { [Environment]::UserName }
-    return "/Library/Managed Preferences/$userName/com.brave.Browser.plist"
+    return "/Library/Managed Preferences/$userName/$(Get-MacOSPolicyDomain -Channel $Channel).plist"
 }
 
 function Get-ConfigurationProfileReplaceNote {
-    # Every exported profile carries the same PayloadIdentifier, so installing one replaces the last
-    # and drops the policies that only the last one had.
-    return 'Installing it replaces the BraveDebloater profile you installed before, so export every policy you want in one command.'
+    return 'Installing it replaces the BraveDebloater profile for this channel, so export every policy you want in one command.'
 }
 
 function Get-BravePolicyFileLocation {
@@ -309,8 +320,7 @@ function Get-PolicyOutputPathConflict {
         [void]$targetFiles.Add([string]$Target.Path)
     }
     elseif ($Target.Kind -eq 'MacOSDefaults' -and -not [string]::IsNullOrWhiteSpace($HOME)) {
-        # `defaults write com.brave.Browser` stores the user policies in this file.
-        [void]$targetFiles.Add((Join-Path $HOME 'Library/Preferences/com.brave.Browser.plist'))
+        [void]$targetFiles.Add((Join-Path $HOME "Library/Preferences/$($Target.Path).plist"))
     }
     foreach ($targetFile in $targetFiles) {
         if ([string]::Equals($outputPath, (Resolve-FileSystemLinkPath -Path $targetFile), $comparison)) {
@@ -357,6 +367,33 @@ function Assert-PolicyOutputPath {
     }
 }
 
+function Assert-LinuxPolicyWritePath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if ([IO.Path]::DirectorySeparatorChar -eq '/' -and -not $IsMacOS -and -not (Test-PathIsUnderDirectory -Path $Path -Directory '/' -RejectLinks)) {
+        throw "The policy path '$Path' contains a link. Inspect its destination and pass the real file with -PolicyPath."
+    }
+}
+
+function Resolve-LinuxPolicyPath {
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$ReadOnly, [switch]$ConfirmDestination)
+
+    if ([IO.Path]::DirectorySeparatorChar -ne '/' -or $IsMacOS) { return $Path }
+    if ($Path -ceq '/etc/brave/policies/managed/BraveDebloater.json' -and -not $ConfirmDestination) {
+        # A restore authorizes this exact system path without an explicit -PolicyPath.
+        if (-not $ReadOnly) { Assert-LinuxPolicyWritePath -Path $Path }
+        return $Path
+    }
+
+    # Pin a custom policy file for the whole run, including its backup. -m also supports a new file.
+    $resolved = @(& /usr/bin/realpath -m -- $Path)
+    if ($LASTEXITCODE -ne 0 -or $resolved.Count -ne 1) {
+        throw "Could not resolve Linux policy file '$Path'. Pass its real file with -PolicyPath."
+    }
+    Assert-LinuxPolicyWritePath -Path $resolved[0]
+    return $resolved[0]
+}
+
 function Get-ManagedPolicyJson {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -393,23 +430,17 @@ function Grant-ManagedPolicyReadAccess {
     # Brave reads its managed policy folder as the signed-in user. Under a restrictive root umask (027 or
     # 077) the file and the folders created for it would be unreadable to Brave, and the policies would
     # silently not apply. Covers the file and the brave/policies/managed folders above it.
-    if (-not (Test-UnixFileModeSupported)) {
+    if ([System.IO.Path]::DirectorySeparatorChar -ne '/') {
         return
     }
 
-    $fileMode = [int][System.IO.File]::GetUnixFileMode($Path)
-    $readBits = 36 # 0044: group and others may read.
-    if (($fileMode -band $readBits) -ne $readBits) {
-        [System.IO.File]::SetUnixFileMode($Path, [System.IO.UnixFileMode]($fileMode -bor $readBits))
-    }
+    & /bin/chmod go+r $Path
+    if ($LASTEXITCODE -ne 0) { throw "Could not grant Brave read access to policy file '$Path'." }
 
-    $enterBits = 45 # 0055: group and others may list and enter.
     $directory = Split-Path -Parent $Path
     for ($level = 0; $level -lt 3 -and -not [string]::IsNullOrWhiteSpace($directory); $level++) {
-        $directoryMode = [int][System.IO.File]::GetUnixFileMode($directory)
-        if (($directoryMode -band $enterBits) -ne $enterBits) {
-            [System.IO.File]::SetUnixFileMode($directory, [System.IO.UnixFileMode]($directoryMode -bor $enterBits))
-        }
+        & /bin/chmod go+rx $directory
+        if ($LASTEXITCODE -ne 0) { throw "Could not grant Brave access to policy directory '$directory'." }
         $directory = Split-Path -Parent $directory
     }
 }
@@ -454,7 +485,7 @@ function Test-ManagedPolicyPath {
     if ($Path -like 'Registry::*' -or $Path -like 'HKEY_*' -or $Path -like 'HK??:*') {
         return $false
     }
-    return ($Path -ne 'com.brave.Browser')
+    return ($Path -notin (Get-MacOSPolicyDomain))
 }
 
 function Get-PolicyTargetElevationHint {
@@ -509,9 +540,7 @@ function Get-PolicyValue {
                 }
             }
             catch {
-                # The value could not be read (e.g. access denied). We cannot tell whether it was
-                # absent or merely unreadable, so flag it as a read error. The snapshot records this so
-                # a later restore skips the value instead of deleting one that may actually be present.
+                # An unreadable value must never be backed up as absent.
                 return [pscustomobject]@{ Exists = $false; Value = $null; Kind = $null; ReadError = $true; ErrorMessage = $_.Exception.Message }
             }
         }
@@ -528,13 +557,17 @@ function Get-PolicyValue {
                 }
             }
             catch {
-                # The whole managed policy file is unreadable or not a JSON object. Treat it like an
-                # unreadable registry value so leftover scans and backups skip it instead of aborting
-                # a dry-run or WhatIf preview.
+                # Previews can report an unreadable file; a backup must stop before any policy write.
                 return [pscustomobject]@{ Exists = $false; Value = $null; Kind = $null; ReadError = $true; ErrorMessage = $_.Exception.Message }
             }
         }
         return [pscustomobject]@{ Exists = $false; Value = $null; Kind = $null; ReadError = $false }
+    }
+
+    if ($Target.Kind -eq 'MacOSDefaults') {
+        # Back up only the signed-in user's stored override. A managed profile can supply the effective value.
+        $userPlist = Join-Path $HOME "Library/Preferences/$($Target.Path).plist"
+        $Target = [pscustomobject]@{ Kind = 'MacOSPlist'; Path = $userPlist }
     }
 
     if ($Target.Kind -eq 'MacOSPlist') {
@@ -546,17 +579,13 @@ function Get-PolicyValue {
         }
 
         try {
-            $lintOutput = @(& /usr/bin/plutil -lint -s -- $Target.Path 2>&1)
-            if ($LASTEXITCODE -ne 0) {
-                throw "Could not read $($Target.Path): $(($lintOutput -join ' ').Trim())"
-            }
-            $xmlText = @(& /usr/bin/plutil -extract $Name xml1 -o - -- $Target.Path 2>$null)
-            $found = $LASTEXITCODE -eq 0
-            $global:LASTEXITCODE = 0
-            if (-not $found) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $xmlText = @(& /usr/bin/plutil -convert xml1 -o - -- $Target.Path 2>&1)
+            if ($LASTEXITCODE -ne 0) { throw "Could not read $($Target.Path): $(($xmlText -join ' ').Trim())" }
+            $value = ConvertFrom-PlistXml -Text ($xmlText -join "`n") -Key $Name
+            if ($null -eq $value) {
                 return [pscustomobject]@{ Exists = $false; Value = $null; Kind = $null; ReadError = $false }
             }
-            $value = ConvertFrom-PlistXml -Text ($xmlText -join "`n")
         }
         catch {
             $global:LASTEXITCODE = 0
@@ -572,49 +601,6 @@ function Get-PolicyValue {
             return [pscustomobject]@{ Exists = $true; Value = $value; Kind = 'String'; ReadError = $false }
         }
         return [pscustomobject]@{ Exists = $true; Value = $value; Kind = 'Json'; ReadError = $false }
-    }
-
-    if ($Target.Kind -eq 'MacOSDefaults') {
-        if (-not (Test-Path -LiteralPath '/usr/bin/defaults')) {
-            return [pscustomobject]@{ Exists = $false; Value = $null; Kind = $null; ReadError = $true; ErrorMessage = 'The macOS policy reader /usr/bin/defaults is unavailable on this host.' }
-        }
-
-        $domain = $Target.Path
-        try {
-            $output = & /usr/bin/defaults read $domain $Name 2>$null
-            $readSucceeded = $LASTEXITCODE -eq 0
-            $typeOutput = @()
-            if ($readSucceeded) {
-                # `defaults read` prints booleans as 1/0. Ask for the stored type so the snapshot
-                # keeps booleans as booleans and a restore writes them back with -bool.
-                $typeOutput = @(& /usr/bin/defaults read-type $domain $Name 2>$null)
-                if (($typeOutput -join ' ') -match '(?i)array|dictionary') {
-                    $plistText = @(& /usr/bin/defaults export $domain - 2>$null)
-                    if ($LASTEXITCODE -ne 0) { throw "Could not export macOS policy domain '$domain' for reading." }
-                    $jsonText = @($plistText | & /usr/bin/plutil -extract $Name json -o - -- -)
-                    if ($LASTEXITCODE -ne 0) { throw "Could not decode structured macOS policy '$Name'." }
-                    $parsed = ConvertFrom-JsonText -Json ('{"value":' + ($jsonText -join "`n") + '}')
-                    $value = $parsed.value
-                    return [pscustomobject]@{ Exists = $true; Value = $value; Kind = 'Json'; ReadError = $false }
-                }
-            }
-        }
-        catch {
-            return [pscustomobject]@{ Exists = $false; Value = $null; Kind = $null; ReadError = $true; ErrorMessage = $_.Exception.Message }
-        }
-        # `defaults read` exits non-zero when the key is absent (the common case during a scan).
-        # Clear LASTEXITCODE so a missing key does not leak a failure exit code to the script.
-        $global:LASTEXITCODE = 0
-        if ($readSucceeded) {
-            $text = ($output -join "`n").Trim()
-            $number = 0
-            $value = if ([int]::TryParse($text, [ref]$number)) { $number } else { $text }
-            if ($value -is [int] -and (($typeOutput -join ' ') -match '(?i)boolean')) {
-                $value = [bool]$number
-            }
-            $kind = if ($value -is [int] -or $value -is [bool]) { 'DWord' } else { 'String' }
-            return [pscustomobject]@{ Exists = $true; Value = $value; Kind = $kind; ReadError = $false }
-        }
     }
 
     return [pscustomobject]@{ Exists = $false; Value = $null; Kind = $null; ReadError = $false }
@@ -728,7 +714,7 @@ function Get-PolicySnapshot {
         if ($value.ReadError) {
             $detail = Get-PolicyValueErrorMessage -Value $value
             $detailText = if ([string]::IsNullOrWhiteSpace($detail)) { '.' } else { ": $detail" }
-            Write-Warning "Could not read policy value '$policyName' at '$($Target.Path)', so it was excluded from the backup and a restore will leave it untouched$detailText"
+            throw "Could not back up policy '$policyName' at '$($Target.Path)'$detailText No policies were changed."
         }
         [void]$snapshot.Add([pscustomobject]@{
                 name = $policyName
@@ -839,19 +825,15 @@ function Remove-PolicyValue {
         if (-not $current.Exists) {
             return
         }
+        $PSNativeCommandUseErrorActionPreference = $false
         if ($Target.Kind -eq 'MacOSPlist') {
             & /usr/bin/plutil -remove $Name -- $Target.Path 2>$null
         }
         else {
             & /usr/bin/defaults delete $Target.Path $Name 2>$null
         }
-        # Deleting an absent key exits non-zero; clear it so the exit code is not leaked.
         $global:LASTEXITCODE = 0
-        $after = Get-PolicyValue -Target $Target -Name $Name
-        if ($after.ReadError -or $after.Exists) {
-            $cause = if ($Target.Kind -eq 'MacOSDefaults') { 'A configuration profile may set it: check System Settings > General > Device Management. Otherwise check file permissions' } else { 'Check file permissions' }
-            throw "macOS still reports policy '$Name' at $($Target.Path) after removing it. $cause, then rerun the command."
-        }
+        Assert-MacOSPolicyWritten -Target $Target -Name $Name -Removed
     }
 }
 
@@ -860,13 +842,24 @@ function Assert-MacOSPolicyWritten {
         [Parameter(Mandatory = $true)]$Target,
         [Parameter(Mandatory = $true)][string]$Name,
         $Value,
-        [string]$Type
+        [string]$Type,
+        [switch]$Removed
     )
 
-    $written = Get-PolicyValue -Target $Target -Name $Name
-    if ($written.ReadError -or -not $written.Exists -or -not (Test-PolicyValueMatches -ActualValue $written.Value -ExpectedValue $Value -Type $Type)) {
-        throw "macOS reported success for '$Name', but reading $($Target.Path) back did not return the new value. Policies set before it in this run stay set; undo them with the backup listed above."
+    # cfprefsd can flush a defaults change to the user's plist after the defaults process returns.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $written = Get-PolicyValue -Target $Target -Name $Name
+        if ($written.ReadError) { throw "Could not verify '$Name' at $($Target.Path): $(Get-PolicyValueErrorMessage -Value $written)" }
+        if ($Removed -and -not $written.Exists) { return }
+        if (-not $Removed -and $written.Exists -and (Test-PolicyValueMatches -ActualValue $written.Value -ExpectedValue $Value -Type $Type)) { return }
+        if ($Target.Kind -ne 'MacOSDefaults' -or $timer.Elapsed.TotalSeconds -ge 5) { break }
+        Start-Sleep -Milliseconds 100
+    } while ($true)
+    if ($Removed) {
+        throw "macOS still reports policy '$Name' at $($Target.Path) after removing it. Check file permissions, then rerun the command."
     }
+    throw "macOS reported success for '$Name', but reading $($Target.Path) back did not return the new value. Policies set before it in this run stay set; undo them with the backup listed above."
 }
 
 function Get-RegistryPolicyReport {
@@ -911,6 +904,63 @@ function Get-RegistryPolicyReport {
     }
 }
 
+function Get-LinuxPolicyReport {
+    param([string]$Path, [switch]$Directory)
+
+    $report = [pscustomobject]@{ Scope = 'LocalMachine'; Path = $Path; KeyExists = $false; CanRead = $true; ErrorMessage = ''; Entries = @() }
+    $issues = New-Object System.Collections.Generic.List[string]
+    $entries = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    try {
+        $fullPath = Get-FullFileSystemPath $Path
+        if ($Directory) {
+            [string[]]$files = [IO.Directory]::GetFiles($fullPath)
+            # Chromium gives the last filename in UTF-8 byte order precedence over earlier files.
+            [string[]]$keys = @(foreach ($file in $files) { [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($file)) })
+            [Array]::Sort($keys, $files, [StringComparer]::Ordinal)
+        }
+        else {
+            [void][IO.File]::GetAttributes($fullPath)
+            $files = @($fullPath)
+        }
+        $report.KeyExists = $true
+        foreach ($file in $files) {
+            try {
+                if ([IO.Path]::DirectorySeparatorChar -eq '/') {
+                    # Directory.GetFiles includes devices and FIFOs. Only read regular files or links to them.
+                    $test = if ([IO.File]::Exists('/usr/bin/test')) { '/usr/bin/test' } else { '/bin/test' }
+                    $PSNativeCommandUseErrorActionPreference = $false
+                    & $test -f $file
+                    $status = $LASTEXITCODE
+                    $global:LASTEXITCODE = 0
+                    if ($status -eq 1 -and $Directory) { continue }
+                    if ($status -ne 0) { throw 'Expected a readable regular file.' }
+                }
+                $raw = Get-Utf8FileContent $file
+                # Wrapping preserves the top-level type even on PowerShell versions that unwrap one-item arrays.
+                $json = (ConvertFrom-JsonText ('{"policies":' + $raw + [Environment]::NewLine + '}')).policies
+                if ($json -isnot [System.Management.Automation.PSCustomObject]) { throw 'Expected a JSON object.' }
+                foreach ($property in $json.PSObject.Properties) {
+                    if ($property.Name -ceq '3rdparty') { continue } # Chromium loads extension policies separately.
+                    $sources = @($file)
+                    if ($entries.ContainsKey($property.Name)) { $sources = $entries[$property.Name].Sources + $file }
+                    $entries[$property.Name] = [pscustomobject]@{
+                        Name = $property.Name; Value = $property.Value; Kind = (Get-ManagedPolicyValueKind $property.Value)
+                        Sources = $sources
+                    }
+                }
+            }
+            catch { [void]$issues.Add("${file}: $($_.Exception.Message)") }
+        }
+    }
+    catch [System.IO.DirectoryNotFoundException] { return $report }
+    catch [System.IO.FileNotFoundException] { return $report }
+    catch { [void]$issues.Add("${Path}: $($_.Exception.Message)") }
+    $report.Entries = @($entries.Values)
+    $report.CanRead = $issues.Count -eq 0
+    $report.ErrorMessage = $issues -join [Environment]::NewLine
+    return $report
+}
+
 function Get-PolicyReport {
     param(
         [Parameter(Mandatory = $true)]$Target,
@@ -922,19 +972,14 @@ function Get-PolicyReport {
         return Get-RegistryPolicyReport -ScopeName $ScopeName
     }
 
+    if ($Target.Kind -eq 'JsonFile') { return Get-LinuxPolicyReport -Path $Target.Path }
     $entries = New-Object System.Collections.Generic.List[object]
     $keyExists = Test-Path -LiteralPath $Target.Path
     $canRead = $true
     $errorMessage = ''
 
     try {
-        if ($Target.Kind -eq 'JsonFile' -and $keyExists) {
-            $json = Get-ManagedPolicyJson -Path $Target.Path
-            foreach ($property in $json.PSObject.Properties) {
-                [void]$entries.Add([pscustomobject]@{ Name = $property.Name; Value = $property.Value; Kind = (Get-ManagedPolicyValueKind -Value $property.Value) })
-            }
-        }
-        elseif ($Target.Kind -eq 'MacOSDefaults' -or $Target.Kind -eq 'MacOSPlist') {
+        if ($Target.Kind -eq 'MacOSDefaults' -or $Target.Kind -eq 'MacOSPlist') {
             foreach ($policyName in $PolicyNames) {
                 $value = Get-PolicyValue -Target $Target -Name $policyName
                 if ($value.ReadError) {
@@ -966,9 +1011,9 @@ function Get-PolicyReport {
 }
 
 function Get-PolicyEntryMap {
-    param([object[]]$Entries)
+    param([object[]]$Entries, [switch]$CaseSensitive)
 
-    $map = @{}
+    $map = if ($CaseSensitive) { [hashtable]::new([StringComparer]::Ordinal) } else { @{} }
     foreach ($entry in @($Entries)) {
         $map[[string]$entry.Name] = $entry
     }
@@ -1175,7 +1220,7 @@ function ConvertFrom-PlistNode {
 }
 
 function ConvertFrom-PlistXml {
-    param([Parameter(Mandatory = $true)][string]$Text)
+    param([Parameter(Mandatory = $true)][string]$Text, [string]$Key)
 
     $settings = New-Object System.Xml.XmlReaderSettings
     $settings.DtdProcessing = [System.Xml.DtdProcessing]::Ignore
@@ -1193,13 +1238,20 @@ function ConvertFrom-PlistXml {
     if ($document.DocumentElement.LocalName -ne 'plist' -or $rootValue.Count -ne 1) {
         throw 'Expected a plist document with one value.'
     }
+    if ($PSBoundParameters.ContainsKey('Key')) {
+        if ($rootValue[0].LocalName -ne 'dict') { throw 'Expected a policy plist with a dictionary.' }
+        foreach ($entry in $rootValue[0].SelectNodes('key')) {
+            if ($entry.InnerText -ceq $Key) { return ,(ConvertFrom-PlistNode -Node $entry.SelectSingleNode('following-sibling::*[1]')) }
+        }
+        return $null
+    }
     return ,(ConvertFrom-PlistNode -Node $rootValue[0])
 }
 
 function ConvertTo-PlistDocument {
     param(
         [Parameter(Mandatory = $true)]$Payload,
-        [string]$Domain = 'com.brave.Browser',
+        [ValidateSet('com.brave.Browser', 'com.brave.Browser.beta', 'com.brave.Browser.nightly')][string]$Domain = 'com.brave.Browser',
         [switch]$MobileConfig,
         [ValidateSet('', 'System', 'User')][string]$PayloadScope = ''
     )
@@ -1212,6 +1264,12 @@ function ConvertTo-PlistDocument {
     if ($MobileConfig) {
         $uuid = [guid]::NewGuid().ToString().ToUpperInvariant()
         $payloadUuid = [guid]::NewGuid().ToString().ToUpperInvariant()
+        $profileId = 'org.bravedebloater.brave' + $Domain.Substring('com.brave.Browser'.Length)
+        $displayName = switch ($Domain) {
+            'com.brave.Browser.beta' { 'BraveDebloater Brave Beta policies' }
+            'com.brave.Browser.nightly' { 'BraveDebloater Brave Nightly policies' }
+            default { 'BraveDebloater Brave policies' }
+        }
         [void]$lines.Add('<dict>')
         [void]$lines.Add('  <key>PayloadContent</key>')
         [void]$lines.Add('  <array>')
@@ -1235,7 +1293,7 @@ function ConvertTo-PlistDocument {
         [void]$lines.Add('        </dict>')
         [void]$lines.Add('      </dict>')
         [void]$lines.Add('      <key>PayloadIdentifier</key>')
-        [void]$lines.Add('      <string>org.bravedebloater.brave.managed</string>')
+        [void]$lines.Add("      <string>$profileId.managed</string>")
         [void]$lines.Add('      <key>PayloadType</key>')
         [void]$lines.Add('      <string>com.apple.ManagedClient.preferences</string>')
         [void]$lines.Add('      <key>PayloadUUID</key>')
@@ -1245,9 +1303,9 @@ function ConvertTo-PlistDocument {
         [void]$lines.Add('    </dict>')
         [void]$lines.Add('  </array>')
         [void]$lines.Add('  <key>PayloadDisplayName</key>')
-        [void]$lines.Add('  <string>BraveDebloater Brave policies</string>')
+        [void]$lines.Add("  <string>$displayName</string>")
         [void]$lines.Add('  <key>PayloadIdentifier</key>')
-        [void]$lines.Add('  <string>org.bravedebloater.brave</string>')
+        [void]$lines.Add("  <string>$profileId</string>")
         if (-not [string]::IsNullOrEmpty($PayloadScope)) {
             # macOS installs a profile without PayloadScope at the User level. iOS ignores the key.
             [void]$lines.Add('  <key>PayloadScope</key>')
@@ -1326,6 +1384,11 @@ function Get-PolicyExportFormat {
     )
 
     $extension = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
+    if ($Target.Platform -eq 'iOS') {
+        if ($extension -eq '.plist') { return 'Plist' }
+        if ($extension -eq '.json') { return 'Json' }
+        throw 'For iOS, choose a .plist or .json file and import its policy dictionary as managed app configuration for Brave in your MDM.'
+    }
     if ($extension -eq '.reg') {
         if ($Target.Kind -ne 'Registry') {
             throw "A .reg export needs a Windows registry target. Add -Platform Windows, or export a .json, .plist, or .mobileconfig file for $($Target.Platform)."
@@ -1335,7 +1398,7 @@ function Get-PolicyExportFormat {
     if ($extension -eq '.json' -or $Target.Platform -eq 'Linux' -or $Target.Platform -eq 'Android') {
         return 'Json'
     }
-    if ($extension -eq '.mobileconfig' -or $Target.Platform -eq 'iOS') {
+    if ($extension -eq '.mobileconfig') {
         return 'MobileConfig'
     }
     if ($extension -eq '.plist' -or $Target.Platform -eq 'macOS') {
@@ -1369,7 +1432,8 @@ function Export-PolicyPayload {
             # A System profile is what fills /Library/Managed Preferences/com.brave.Browser.plist,
             # the machine-wide target that -Doctor -Scope LocalMachine reads.
             $payloadScope = if ($Target.Platform -eq 'macOS') { 'System' } else { '' }
-            Set-TextFileContent -Path $Path -Content (ConvertTo-PlistDocument -Payload $Payload -MobileConfig -PayloadScope $payloadScope)
+            $domain = if ($Target.PSObject.Properties['Domain']) { $Target.Domain } else { 'com.brave.Browser' }
+            Set-TextFileContent -Path $Path -Content (ConvertTo-PlistDocument -Payload $Payload -MobileConfig -PayloadScope $payloadScope -Domain $domain)
         }
         default {
             Set-TextFileContent -Path $Path -Content (ConvertTo-PlistDocument -Payload $Payload)

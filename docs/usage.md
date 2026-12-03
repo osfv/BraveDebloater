@@ -171,7 +171,7 @@ It checks policy locations, detected feature status, DNS-over-HTTPS mode and res
 
 On macOS, Doctor reads managed, obsolete, and explicitly blocked policy names individually. It does not enumerate other names, including policies covered only by a safety pattern. The report identifies this limit and marks policy read failures as an incomplete safety check. Open `brave://policy` to review the full list.
 
-This helps after testing other debloat tools. Machine-wide policies can make Brave settings appear managed for every Windows user, even when current-user policies look empty. On Linux, where one policy file serves every user, the report lists `LocalMachine` only.
+On Linux, Doctor scans the policy files in `/etc/brave/policies/managed/` and reports them under `LocalMachine`. Pass `-PolicyPath` to inspect just the named file. Applying policies still targets only `BraveDebloater.json` or your explicit `-PolicyPath`.
 
 ## Restore
 
@@ -193,7 +193,11 @@ Every apply run ends with the exact restore arguments for its backup, ready to p
 
 Restore validates the backup before it writes. Registry restores are limited to Brave policy keys, the recorded policy kind must match the recorded path (a Linux JSON backup only restores to the Linux managed file or your `-PolicyPath`, a macOS plist backup only to the managed plist or your `-PolicyPath`), and Linux JSON or macOS values are written back with the exact type the backup recorded. Profile file restores are limited to `Preferences` files under the selected `-ProfileRoot`; each backup keeps its own copies under `backups/profile-files/<backup-name>/`, and pruning only deletes copies inside the pruned backup's own folder.
 
-If a profile copy referenced by a backup is missing, restore stops before changing any policies or profiles. Keep the JSON backup and its `profile-files/` copies together.
+Keep the backup JSON and its `profile-files/` tree together. You can move the whole backup folder. Undo restores individual preferences whose values still match what that run set. Later changes, including edits to those preferences, stay in the profile. If you delete a profile afterward, undo skips it and continues with the remaining profiles and policies. Undo rejects linked files or directories below the selected profile or backup root.
+
+When running profile cleanup or undo with `sudo`, pass the real profile directory if your usual path contains a symlink. If an earlier backup recorded that link, pass its real directory with `-ProfileRoot` while the link still points there. Undo checks the recorded root and its files before changing policies.
+
+Older backups lack a list of changed preferences. Undo restores their policies and skips any `Preferences` file that differs from its saved copy. To recover whole files from an older backup, preview the same undo command with `-RestoreLegacyProfileFiles`. Review the paths, close Brave, then add `-Apply`. This replaces each listed file with its saved copy and discards later edits to that file.
 
 ## Machine-wide mode
 
@@ -225,19 +229,21 @@ To target another loaded Windows user's policy hive from an elevated PowerShell 
 
 The target is exactly `HKEY_USERS\<SID>\Software\Policies\BraveSoftware\Brave`. The hive must already be loaded, and restores require the same explicit `-UserSid`; `-PolicyPath` cannot authorize an `HKEY_USERS` restore. Pass that user's `-ProfileRoot` explicitly when also using `-IncludeProfilePreferences`.
 
-macOS current-user mode uses `defaults write com.brave.Browser`. Brave shows these policies as Recommended in `brave://policy`, so they set the default and you can still change the setting in Brave. Brave accepts `AutofillSettings` only as a mandatory policy, so current-user runs skip it and say so. `-List` and `-ReportPath` name the skipped policy, and a run that has nothing else to do says so and writes no backup. If an earlier version wrote `AutofillSettings` for the current user, Brave shows it as an error, so the run backs that value up and removes it. Each write is read back, and the run stops if macOS reported success without storing the value.
+macOS current-user runs write Recommended policies to the selected channel's defaults domain. The preview lists mandatory-only and unsupported policies that it skips. All 13 policies in `Standard` need a configuration profile. If an earlier run wrote a mandatory-only policy, the preview shows any stale local value that `-Apply` would back up and remove. Preferences supplied by an installed configuration profile belong to that profile.
 
-macOS takes machine-wide (mandatory) policies from a configuration profile. A macOS tester saw `defaults write` to `/Library/Managed Preferences/com.brave.Browser.plist` exit 0 and store nothing, and macOS manages that folder itself, so a file written there by hand may not last. So `-Scope LocalMachine -Apply` on macOS writes nothing and points you to a profile instead:
+To apply mandatory policies such as Wallet, export a configuration profile and install it. Installation requires an administrator account on the Mac. This command exports the supported Extreme policies.
 
 ```powershell
 ./Invoke-BraveDebloat.ps1 -Platform macOS -Scope LocalMachine -Preset Extreme -ExportPolicyPath ./brave.mobileconfig
 ```
 
-Open `brave.mobileconfig`, then install it in System Settings > General > Device Management. The macOS export sets `PayloadScope` to `System`, so the profile applies to every user on the Mac and macOS asks for an administrator password to install it. Chromium reads policies from a configuration profile as Mandatory, the level `AutofillSettings` needs. Open `brave://policy` after installing to confirm: the policies show as Mandatory and apply to Machine. Every export carries the same profile identifier, so installing one replaces the BraveDebloater profile you installed before: export every policy you want in one command, not one feature at a time. To undo, remove the BraveDebloater Brave policies profile there. `-Doctor` reads the machine-wide plist that the profile creates, `/Library/Managed Preferences/com.brave.Browser.plist`, and reports it under LocalMachine. Profiles exported by BraveDebloater 0.9.4 and earlier have no `PayloadScope`, so macOS installed them for one user, in `/Library/Managed Preferences/<user>/`. `-Doctor` reports those as a `CurrentUser profile`. Export the profile again and install it to apply it to every user. A restore refuses backups that target it, in a preview too, and points to the profile instead of asking for `sudo`. With `-PolicyPath`, machine-wide runs write that plist file instead, for testing or for your own deployment tool.
+Open `brave.mobileconfig` and install it in System Settings > General > Device Management. Restart that channel of Brave and open `brave://policy`. For Wallet, check that `BraveWalletDisabled` is true at the Mandatory level and open `brave://wallet` to verify its effect.
+
+Install one profile per channel containing all the settings you want. Installing another BraveDebloater profile for that channel replaces the previous one. To undo, remove the corresponding BraveDebloater profile. Doctor also reports user-level profiles from older releases. If an organization manages the profile, ask its administrator to update it.
 
 Linux writes JSON policy values to `/etc/brave/policies/managed/BraveDebloater.json`, a machine-wide, mandatory location (see [Machine-wide mode](#machine-wide-mode)). Other values in that file, including date strings, are kept as written. On PowerShell 7.0 to 7.4, which cannot keep date strings as text, apply and restore stop before changing a policy file that contains them.
 
-Android and iOS/iPadOS do not support local writes from this script. Use `-ExportPolicyPath` to create an MDM payload. Brave documents limited iOS/iPadOS support for Playlist, VPN, News, Talk, Rewards, and AI Chat policies.
+For Android, export the policy JSON to your MDM. For iOS or iPadOS, import the exported plist dictionary as managed app configuration for Brave in your MDM. You can also export JSON for MDMs that accept that format. Brave documents mobile policies for Playlist, VPN, News, Talk, Rewards, and AI Chat on iOS.
 
 Examples:
 
@@ -246,13 +252,15 @@ Examples:
 .\Invoke-BraveDebloat.ps1 -Platform Linux -Preset Extreme -Apply
 .\Invoke-BraveDebloat.ps1 -Platform Windows -Preset Extreme -ExportPolicyPath .\brave-policy.reg
 .\Invoke-BraveDebloat.ps1 -Platform Linux -Preset Extreme -ExportPolicyPath .\brave-policy.json
-.\Invoke-BraveDebloat.ps1 -Platform iOS -OnlyFeature Rewards -ExportPolicyPath .\brave-ios.mobileconfig
+.\Invoke-BraveDebloat.ps1 -Platform iOS -OnlyFeature Rewards -ExportPolicyPath .\brave-ios.plist
 .\Invoke-BraveDebloat.ps1 -Platform Android -OnlyFeature Rewards -ExportPolicyPath .\brave-android-mdm.json
 ```
 
-`-ExportPolicyPath` picks the format from the platform and file extension: `.reg` for Windows registry policies, `.json` for Linux and Android, `.plist` for macOS, and `.mobileconfig` for iOS/iPadOS or for a macOS configuration profile. Exports and previews never write to the policy target, so they do not need an elevated session. If `-Apply` is present together with `-ExportPolicyPath`, only the export file is written and `-Apply` is ignored with a warning.
+Use `.reg` for the Windows registry, `.json` for Linux or Android, `.plist` for a policy dictionary, and `.mobileconfig` for a macOS configuration profile. Export only writes the named output file and needs no elevation. Adding `-Apply` to an export has no effect on the policy target.
 
 Use `-PolicyPath` when testing, or when your managed Linux or macOS machine-wide policy file lives somewhere custom. It has no effect on Windows registry or macOS `defaults` targets, and the script says so. The path is recorded in full in backups, so a later restore matches even when you pass it as a relative path from another folder.
+
+On Linux, a custom policy path can be a symbolic link. Apply records its real destination. Undo accepts the same link while it still points there. For a linked system policy path, inspect the destination and name the real file with `-PolicyPath`. Use the real path when restoring older backups that recorded a link.
 
 ## Brave channels
 
@@ -263,4 +271,4 @@ Profile preference cleanup targets Brave Stable by default. Use `-Channel` when 
 .\Invoke-BraveDebloat.ps1 -Channel Nightly -IncludeProfilePreferences
 ```
 
-Stable policy behavior is unchanged. `-ProfileRoot` still overrides the detected profile path.
+On macOS, `-Channel` also selects the policy domain for apply, Doctor, and profile exports. Beta uses `com.brave.Browser.beta`, Nightly uses `com.brave.Browser.nightly`, and Stable uses `com.brave.Browser`. Undo uses the domain recorded in its backup. `-ProfileRoot` overrides the default profile folder.

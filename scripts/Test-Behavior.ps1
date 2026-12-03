@@ -104,6 +104,34 @@ try {
     $dnsDoctorModeOnlyOutput = (& $scriptPath -Doctor -Platform Linux -PolicyPath $dnsDoctorModeOnlyPath -ProfileRoot $missingProfileRoot -BackupDirectory $doctorBackupDirectory *>&1 | Out-String -Width 4096)
     Assert-TextContains -Text $dnsDoctorModeOnlyOutput -Expected 'DNS over HTTPS: off' -Context 'Doctor target with DNS mode and no resolver'
 
+    # Point the default Linux target at a fixture directory so Doctor exercises its normal discovery path.
+    function Get-LinuxDirectoryDoctorOutput {
+        param([string]$Directory)
+        foreach ($module in @('Common', 'Manifest', 'PlatformPolicy', 'Backup', 'ProfilePreferences', 'Reports')) {
+            . (Join-Path $root "src/$module.ps1")
+        }
+        function Get-PolicyTarget { return [pscustomobject]@{ Kind = 'JsonFile'; Path = (Join-Path $Directory 'BraveDebloater.json') } }
+        $catalog = Get-JsonFileContent (Join-Path $root 'config/policies.json')
+        Show-DoctorReport -Manifest $catalog -Features @($catalog.features) -PolicyDefinitions (Get-ManifestMap $catalog.policies) -ProfileRoot $missingProfileRoot -BackupDirectory $doctorBackupDirectory -PlatformName Linux *>&1 | Out-String -Width 4096
+    }
+    $linuxDirectory = Join-Path $tempRoot 'LinuxDoctorDirectory'
+    [void][IO.Directory]::CreateDirectory($linuxDirectory)
+    [IO.File]::WriteAllText((Join-Path $linuxDirectory 'BraveDebloater.json'), '{"BraveRewardsDisabled":false,"DnsOverHttpsMode":"off"}')
+    $siblingFile = Join-Path $linuxDirectory 'z-company-policy'
+    [IO.File]::WriteAllText($siblingFile, '{"BraveRewardsDisabled":true,"DnsOverHttpsMode":"secure","DnsOverHttpsTemplates":"https://example.test/dns-query","IPFSEnabled":false,"BraveShieldsDisabledForUrls":[]}')
+    $linuxDoctor = Get-LinuxDirectoryDoctorOutput $linuxDirectory
+    foreach ($expected in @('DNS over HTTPS: secure (https://example.test/dns-query)', "Obsolete leftover policies: detected in $siblingFile", "Safety issue: Protected policy 'BraveShieldsDisabledForUrls'")) {
+        Assert-TextContains $linuxDoctor $expected 'Linux managed directory'
+    }
+    if ($linuxDoctor -notmatch '(?m)^Rewards\s+Applied\b') { throw 'Linux Doctor missed the later file overriding Rewards.' }
+    $brokenFile = Join-Path $linuxDirectory '00-broken'
+    [IO.File]::WriteAllText($brokenFile, '[{"invalidRoot":true}]')
+    $partialDoctor = Get-LinuxDirectoryDoctorOutput $linuxDirectory
+    foreach ($expected in @($brokenFile, 'Safety check incomplete:', "Safety issue: Protected policy 'BraveShieldsDisabledForUrls'", 'DNS over HTTPS: unknown (policy scan incomplete)')) {
+        Assert-TextContains $partialDoctor $expected 'partial Linux managed directory'
+    }
+    Assert-TextContains $dnsDoctorWithoutOutput 'limits this report to' 'explicit Linux policy file'
+
     $doctorApplyBackupDirectory = Join-Path $tempRoot 'DoctorApplyBackups'
     $doctorApplyOutput = (& $scriptPath -Doctor -Apply -ProfileRoot $missingProfileRoot -BackupDirectory $doctorApplyBackupDirectory *>&1 | Out-String -Width 4096)
     Assert-TextContains -Text $doctorApplyOutput -Expected '-Doctor is read-only. -Apply was ignored. No policy, backup, or profile files will be changed.' -Context '-Doctor -Apply output'
@@ -122,7 +150,7 @@ try {
             . (Join-Path $root "src/$module.ps1")
         }
         $doctorManifest = Get-JsonFileContent -Path (Join-Path $root 'config/policies.json')
-        $macDomain = @{ BraveRewardsDisabled = $true; IPFSEnabled = $false; BraveShieldsDisabledForUrls = 'https://example.com' }
+        $macDomain = @{ BraveRewardsDisabled = $true; DnsOverHttpsMode = 'secure'; IPFSEnabled = $false; BraveShieldsDisabledForUrls = 'https://example.com' }
         function Get-PolicyValue {
             param($Target, [string]$Name)
             if ($Target.Kind -eq $TargetKind) {
@@ -139,8 +167,14 @@ try {
     }
     foreach ($targetKind in @('MacOSDefaults', 'MacOSPlist')) {
         $macDoctorOutput = Get-MacOSDoctorOutput -TargetKind $targetKind
+        if ($targetKind -eq 'MacOSDefaults' -and ($macDoctorOutput -match '(?m)^Rewards\s+Applied' -or $macDoctorOutput -match 'DNS over HTTPS:.*secure')) {
+            throw 'Doctor reported a mandatory-only policy from macOS user defaults as active.'
+        }
         Assert-TextContains -Text $macDoctorOutput -Expected "Safety issue: Protected policy 'BraveShieldsDisabledForUrls' is present." -Context "macOS $targetKind -Doctor output"
-        Assert-TextContains -Text $macDoctorOutput -Expected 'Obsolete leftover policies: detected.' -Context "macOS $targetKind -Doctor output"
+        Assert-TextContains -Text $macDoctorOutput -Expected 'Obsolete leftover policies: detected' -Context "macOS $targetKind -Doctor output"
+        if ($targetKind -eq 'MacOSPlist') {
+            Assert-TextDoesNotContain -Text $macDoctorOutput -Unexpected 'Rerun with -Apply to remove them.' -Context 'macOS machine profile obsolete hint'
+        }
         Assert-TextContains -Text $macDoctorOutput -Expected 'IPFSEnabled' -Context "macOS $targetKind -Doctor output"
         Assert-TextDoesNotContain -Text $macDoctorOutput -Unexpected 'Safety: no protected Brave policy names were detected.' -Context "macOS $targetKind -Doctor output"
         Assert-TextContains -Text $macDoctorOutput -Expected 'Other names, including pattern-only matches, were not checked.' -Context "macOS $targetKind scan limits"
@@ -188,6 +222,7 @@ try {
     Assert-TextContains -Text $userProfileDoctor -Expected 'CurrentUser profile secure (https://dns.quad9.net/dns-query)' -Context 'macOS user profile DNS status'
     Assert-TextContains -Text $userProfileDoctor -Expected 'Obsolete leftover policies: detected in a configuration profile, which -Apply cannot change.' -Context 'macOS user profile obsolete hint'
     Assert-TextDoesNotContain -Text $userProfileDoctor -Unexpected 'Rerun with -Apply to remove them.' -Context 'macOS user profile obsolete hint'
+    Assert-TextDoesNotContain -Text $userProfileDoctor -Unexpected 'remove the old profile' -Context 'macOS profile replacement'
     if ($userProfileDoctor -notmatch '(?m)^Rewards\s+Applied\s+Not applied\b') {
         throw "macOS -Doctor did not count user profile values in the CurrentUser feature status: $userProfileDoctor"
     }
@@ -245,6 +280,50 @@ try {
     Assert-TextContains -Text $onlyPatchOutput -Expected 'brave.rewards.enabled' -Context '-OnlyFeature profile patch output'
     Assert-TextDoesNotContain -Text $onlyPatchOutput -Unexpected 'brave.new_tab_page.show_branded_background_image' -Context '-OnlyFeature profile patch output'
     Assert-TextDoesNotContain -Text $onlyPatchOutput -Unexpected 'brave.wallet.show_wallet_icon_on_toolbar' -Context '-OnlyFeature profile patch output'
+
+    & {
+        $profileRoot = Join-Path $tempRoot 'profile-write-eligibility'
+        $profile = New-Item -ItemType Directory -Path (Join-Path $profileRoot 'Default') -Force
+        $preferences = Join-Path $profile.FullName 'Preferences'
+        [IO.File]::WriteAllText($preferences, '{"brave":{"rewards":{"enabled":false}}}')
+        $policy = Join-Path $tempRoot 'profile-write-eligibility.json'
+        $run = @{ Platform = 'Linux'; PolicyPath = $policy; ProfileRoot = $profileRoot; IncludeProfilePreferences = $true; BackupDirectory = (Join-Path $tempRoot 'eligible-backups') }
+        $state = @{ RootChecks = 0; BraveRunning = $false }
+        function Deny-TestProfileWrite { $state.RootChecks++; throw 'Profile root refused.' }
+        function Test-ProfileInUse { return $state.BraveRunning }
+        Set-Alias -Name Assert-UnixProfileWriteRoot -Value Deny-TestProfileWrite
+        Set-Alias -Name Test-BraveUsingProfileRoot -Value Test-ProfileInUse
+
+        foreach ($apply in @($false, $true)) {
+            & $scriptPath @run -OnlyFeature SearchSuggestions -Apply:$apply *> $null
+            if ($state.RootChecks -ne 0 -or (Test-Path -LiteralPath $policy) -ne $apply) { throw 'A policy-only feature consulted the profile root or wrote during preview.' }
+        }
+        $values = [IO.File]::ReadAllText($policy) | ConvertFrom-Json
+        if ($values.SearchSuggestEnabled -ne $false) { throw 'The policy-only feature was not applied.' }
+
+        & $scriptPath @run -OnlyFeature Rewards -Apply *> $null
+        if (([IO.File]::ReadAllText($policy) | ConvertFrom-Json).BraveRewardsDisabled -ne $true) { throw 'An already-matching preference blocked the policy write.' }
+        [IO.File]::WriteAllText($preferences, '{"brave":{"rewards":{"enabled":true}}}')
+        $state.BraveRunning = $true
+        foreach ($apply in @($false, $true)) {
+            $reportPath = Join-Path $tempRoot "running-profile-preflight-$apply.html"
+            $output = & $scriptPath @run -OnlyFeature Rewards -Apply:$apply -ReportPath $reportPath -NoOpenReport *>&1 | Out-String -Width 4096
+            Assert-TextContains -Text $output -Expected 'Brave is running, so profile preference cleanup was skipped. Close Brave' -Context 'running profile preflight warning'
+            $report = [IO.File]::ReadAllText($reportPath)
+            Assert-TextContains -Text $report -Expected 'Brave was running; close it and rerun.' -Context 'running profile preflight report reason'
+            Assert-TextContains -Text $report -Expected 'Profile preferences: Skipped (' -Context 'running profile preflight report summary'
+        }
+        if (([IO.File]::ReadAllText($preferences) | ConvertFrom-Json).brave.rewards.enabled -ne $true) { throw 'A running profile was changed.' }
+
+        $state.BraveRunning = $false
+        $run.PolicyPath = Join-Path $tempRoot 'refused-preset-policy.json'
+        foreach ($apply in @($false, $true)) {
+            $failure = ''
+            try { & $scriptPath @run -Preset Core -Apply:$apply *> $null }
+            catch { $failure = $_.Exception.Message }
+            if ($failure -cne 'Profile root refused.' -or (Test-Path -LiteralPath $run.PolicyPath)) { throw 'An eligible preset bypassed profile containment.' }
+        }
+    }
 
     $onlyDryRunOutput = (& $scriptPath -OnlyFeature Rewards *>&1 | Out-String -Width 4096)
     Assert-TextContains -Text $onlyDryRunOutput -Expected 'Preset: (none - OnlyFeature mode)' -Context '-OnlyFeature dry-run output'
@@ -844,14 +923,19 @@ try {
         throw 'Android policy export did not write BraveRewardsDisabled = true.'
     }
 
-    $iosPolicyPath = Join-Path $tempRoot 'brave-ios.mobileconfig'
+    $iosPolicyPath = Join-Path $tempRoot 'brave-ios.plist'
     $iosExportOutput = (& $scriptPath -Platform iOS -OnlyFeature Rewards -ExportPolicyPath $iosPolicyPath *>&1 | Out-String -Width 4096)
     Assert-TextContains -Text $iosExportOutput -Expected 'Exported 1 policy value(s) for iOS' -Context 'iOS export output'
-    $iosMobileConfig = Get-Content -LiteralPath $iosPolicyPath -Raw
-    Assert-TextContains -Text $iosMobileConfig -Expected 'com.apple.ManagedClient.preferences' -Context 'iOS mobileconfig'
-    Assert-TextContains -Text $iosMobileConfig -Expected 'BraveRewardsDisabled' -Context 'iOS mobileconfig'
-    Assert-TextContains -Text $iosMobileConfig -Expected '<true/>' -Context 'iOS mobileconfig'
-    Assert-TextDoesNotContain -Text $iosMobileConfig -Unexpected 'PayloadScope' -Context 'iOS mobileconfig'
+    [xml]$iosAppConfig = Get-Content -LiteralPath $iosPolicyPath -Raw
+    if ($iosAppConfig.SelectNodes('/plist/dict/key').Count -ne 1 -or $null -eq $iosAppConfig.SelectSingleNode('/plist/dict/key[text()="BraveRewardsDisabled"]/following-sibling::*[1][self::true]')) {
+        throw 'The iOS app configuration must contain the selected policy key and its typed value at the top level.'
+    }
+    $invalidIosExport = Join-Path $tempRoot 'brave-ios.mobileconfig'
+    $iosFormatError = ''
+    try { & $scriptPath -Platform iOS -OnlyFeature Rewards -ExportPolicyPath $invalidIosExport *> $null }
+    catch { $iosFormatError = $_.Exception.Message }
+    Assert-TextContains -Text $iosFormatError -Expected 'managed app configuration' -Context 'iOS mobileconfig refusal'
+    if (Test-Path -LiteralPath $invalidIosExport) { throw 'An invalid iOS export created a file.' }
 
     $iosUnsupportedFailed = $false
     try {
@@ -864,15 +948,11 @@ try {
         throw 'iOS export did not reject unsupported policies.'
     }
 
-    $iosDryRunRejected = $false
-    try {
-        & $scriptPath -Platform iOS -Preset Extreme | Out-Null
-    }
-    catch {
-        $iosDryRunRejected = $_.Exception.Message -match 'unsupported selected policies'
-    }
-    if (-not $iosDryRunRejected) {
-        throw 'iOS dry-run did not reject unsupported policies.'
+    foreach ($listPlan in @($false, $true)) {
+        $iosDryRunRejected = $false
+        try { & $scriptPath -Platform iOS -Preset Extreme -List:$listPlan | Out-Null }
+        catch { $iosDryRunRejected = $_.Exception.Message -match 'unsupported selected policies' }
+        if (-not $iosDryRunRejected) { throw 'The iOS policy preview accepted an unsupported policy.' }
     }
 
     $iosSupportedDryRun = (& $scriptPath -Platform iOS -OnlyFeature Rewards *>&1 | Out-String -Width 4096)
@@ -924,7 +1004,7 @@ try {
     catch {
         $macMachineRefusal = $_.Exception.Message
     }
-    if ($macMachineRefusal -notlike 'macOS only keeps machine-wide Brave policies from a configuration profile*-ExportPolicyPath ./brave.mobileconfig*replaces the BraveDebloater profile you installed before*') {
+    if ($macMachineRefusal -notlike 'macOS only keeps machine-wide Brave policies from a configuration profile*-ExportPolicyPath ./brave.mobileconfig*replaces the BraveDebloater profile for this channel*') {
         throw "macOS LocalMachine -Apply was not refused: $macMachineRefusal"
     }
     if (Test-Path -LiteralPath $macMachineBackupDirectory) {
@@ -932,7 +1012,7 @@ try {
     }
 
     $macUserAutofillPreview = (& $scriptPath -Platform macOS -OnlyFeature Autofill -ProfileRoot $missingProfileRoot *>&1 | Out-String -Width 4096)
-    Assert-TextContains -Text $macUserAutofillPreview -Expected 'Skipped AutofillSettings: Brave accepts it only as a mandatory policy' -Context 'macOS current-user Autofill preview'
+    Assert-TextContains -Text $macUserAutofillPreview -Expected 'Skipped AutofillSettings.' -Context 'macOS current-user Autofill preview'
     Assert-TextDoesNotContain -Text $macUserAutofillPreview -Unexpected 'Would set AutofillSettings' -Context 'macOS current-user Autofill preview'
     # With every selected policy skipped, the run must not promise that -Apply would change something.
     # On a Mac this preview reads the real Brave domain, where leftovers to remove are a valid plan too.
@@ -945,17 +1025,17 @@ try {
         Assert-TextDoesNotContain -Text $macUserAutofillPreview -Unexpected 'Nothing to change' -Context 'macOS current-user Autofill preview with leftovers'
     }
     # -List and the report show the plan that runs: the skipped policy is named, not listed as set.
-    $macUserAutofillList = (& $scriptPath -Platform macOS -OnlyFeature Autofill,Rewards -List *>&1 | Out-String -Width 4096)
+    $macUserAutofillList = (& $scriptPath -Platform macOS -OnlyFeature Autofill,SearchSuggestions -List *>&1 | Out-String -Width 4096)
     Assert-TextContains -Text $macUserAutofillList -Expected 'Skipped AutofillSettings' -Context 'macOS current-user Autofill -List'
     Assert-TextContains -Text $macUserAutofillList -Expected 'Policy plan: 1 to set' -Context 'macOS current-user Autofill -List'
     $macAutofillReport = Join-Path $tempRoot 'mac-autofill-report.html'
-    & $scriptPath -Platform macOS -OnlyFeature Autofill,Rewards -ProfileRoot $missingProfileRoot -ReportPath $macAutofillReport -NoOpenReport *> $null
+    & $scriptPath -Platform macOS -OnlyFeature Autofill,SearchSuggestions -ProfileRoot $missingProfileRoot -ReportPath $macAutofillReport -NoOpenReport *> $null
     $macAutofillReportText = [System.IO.File]::ReadAllText($macAutofillReport)
-    Assert-TextContains -Text $macAutofillReportText -Expected '<code>AutofillSettings</code></div><span>Skipped: Brave accepts it only as a mandatory policy.</span>' -Context 'macOS current-user Autofill report'
+    Assert-TextContains -Text $macAutofillReportText -Expected '<code>AutofillSettings</code></div><span>Requires a configuration profile on macOS.</span>' -Context 'macOS current-user Autofill report'
     Assert-TextContains -Text $macAutofillReportText -Expected '1 skipped' -Context 'macOS current-user Autofill report'
     $macAutofillProfile = Join-Path $tempRoot 'autofill.mobileconfig'
     $macAutofillExport = (& $scriptPath -Platform macOS -OnlyFeature Autofill -ExportPolicyPath $macAutofillProfile *>&1 | Out-String -Width 4096)
-    Assert-TextContains -Text $macAutofillExport -Expected 'Installing it replaces the BraveDebloater profile you installed before, so export every policy you want in one command.' -Context 'macOS configuration profile export'
+    Assert-TextContains -Text $macAutofillExport -Expected 'Installing it replaces the BraveDebloater profile for this channel, so export every policy you want in one command.' -Context 'macOS configuration profile export'
     Assert-TextContains -Text (Get-Content -LiteralPath $macAutofillProfile -Raw) -Expected '<key>AutofillSettings</key>' -Context 'macOS Autofill configuration profile'
     Assert-TextContains -Text $macAutofillExport -Expected 'It applies to every user on this Mac, so macOS asks for an administrator password.' -Context 'macOS configuration profile export'
     [xml]$macAutofillProfileXml = Get-Content -LiteralPath $macAutofillProfile -Raw
@@ -965,6 +1045,29 @@ try {
     }
     $macFileAutofillPreview = (& $scriptPath -Platform macOS -Scope LocalMachine -PolicyPath (Join-Path $tempRoot 'autofill.plist') -OnlyFeature Autofill -ProfileRoot $missingProfileRoot *>&1 | Out-String -Width 4096)
     Assert-TextContains -Text $macFileAutofillPreview -Expected 'Would set AutofillSettings' -Context 'macOS plist file Autofill preview'
+
+    $macStandard = (& $scriptPath -Platform macOS -Preset Standard -List *>&1 | Out-String -Width 4096)
+    Assert-TextContains -Text $macStandard -Expected 'Policy plan: 0 to set, 13 to remove if present.' -Context 'macOS Standard recommended policy support'
+    Assert-TextContains -Text $macStandard -Expected '-ExportPolicyPath ./brave.mobileconfig' -Context 'macOS Standard profile guidance'
+    $macDns = (& $scriptPath -Platform macOS -OnlyFeature SearchSuggestions -DnsOverHttps Secure -DnsOverHttpsTemplates https://dns.quad9.net/dns-query -LockShields *>&1 | Out-String -Width 4096)
+    Assert-TextContains -Text $macDns -Expected 'Would set SearchSuggestEnabled' -Context 'supported macOS recommended policy'
+    Assert-TextDoesNotContain -Text $macDns -Unexpected 'Would set DnsOverHttps' -Context 'dynamic DNS policies require mandatory level'
+    Assert-TextContains -Text $macDns -Expected 'Shield baseline: skipped.' -Context 'macOS Shield baseline level'
+    $macUnmanaged = (& $scriptPath -Platform macOS -OnlyFeature NewTabBackgrounds -DnsOverHttps Unmanaged -List *>&1 | Out-String -Width 4096)
+    Assert-TextContains -Text $macUnmanaged -Expected 'Policy plan: 0 to set, 2 to remove if present.' -Context 'macOS DNS cleanup'
+    $macMixedProfile = Join-Path $tempRoot 'mixed-mac.mobileconfig'
+    & $scriptPath -Platform macOS -OnlyFeature Wallet,BackgroundMode -ExportPolicyPath $macMixedProfile *> $null
+    $macExportText = Get-Content -Raw -LiteralPath $macMixedProfile
+    Assert-TextContains -Text $macExportText -Expected '<key>BraveWalletDisabled</key>' -Context 'macOS managed Wallet export'
+    Assert-TextDoesNotContain -Text $macExportText -Unexpected 'BackgroundModeEnabled' -Context 'macOS unsupported background mode'
+    foreach ($feature in @('BackgroundMode', 'NewTabBackgrounds')) {
+        $refusal = ''
+        try { & $scriptPath -Platform macOS -OnlyFeature $feature -ExportPolicyPath $macMixedProfile *> $null }
+        catch { $refusal = $_.Exception.Message }
+        if ($refusal -notlike 'None of the selected policies can be exported for macOS*' -or (Get-Content -Raw -LiteralPath $macMixedProfile) -cne $macExportText) {
+            throw "An empty macOS policy selection ($feature) must keep the previous export."
+        }
+    }
     $linuxDefaultPreview = (& $scriptPath -Platform Linux -OnlyFeature Rewards -ProfileRoot $missingProfileRoot *>&1 | Out-String -Width 4096)
     # Linux has one policy location for every user, so the run never calls it CurrentUser.
     foreach ($linuxScopePreview in @($linuxDefaultPreview, (& $scriptPath -Platform Linux -Scope CurrentUser -OnlyFeature Rewards -ProfileRoot $missingProfileRoot *>&1 | Out-String -Width 4096))) {
@@ -1052,7 +1155,7 @@ try {
     }
     $utf8Hint = [regex]::Match($utf8ApplyOutput, 'rerun BraveDebloater with: (.+) -Apply').Groups[1].Value
     Assert-TextContains -Text $utf8Hint -Expected '-ProfileRoot ' -Context 'profile apply undo hint'
-    Assert-TextContains -Text (Invoke-Expression "& `$scriptPath $utf8Hint" *>&1 | Out-String -Width 4096) -Expected 'Would restore profile file' -Context 'pasted profile undo hint'
+    Assert-TextContains -Text (Invoke-Expression "& `$scriptPath $utf8Hint" *>&1 | Out-String -Width 4096) -Expected 'No matching profile changes to undo' -Context 'pasted profile undo hint'
 
     # Rewriting Preferences must keep unrelated date strings exactly as written. PowerShell 7 before
     # 7.5 cannot parse them as text, so those versions skip the file instead of changing it.
@@ -1117,8 +1220,8 @@ try {
     }
     $firstCollisionJson = Get-Content -LiteralPath $firstCollisionBackup.FullName -Raw | ConvertFrom-Json
     $secondCollisionJson = Get-Content -LiteralPath ($collisionBackups | Where-Object { $_.Name -ne $firstCollisionBackup.Name } | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
-    $firstProfileBackup = [string]@($firstCollisionJson.profileFiles)[0].backupPath
-    $secondProfileBackup = [string]@($secondCollisionJson.profileFiles)[0].backupPath
+    $firstProfileBackup = Join-Path (Join-Path $collisionBackupDirectory "profile-files/$($firstCollisionBackup.BaseName)") $firstCollisionJson.profileFiles[0].backupPath
+    $secondProfileBackup = Join-Path (Join-Path $collisionBackupDirectory "profile-files/$($collisionBackups[1].BaseName)") $secondCollisionJson.profileFiles[0].backupPath
     if ($firstProfileBackup -eq $secondProfileBackup) {
         throw 'Two apply runs shared the same profile Preferences backup file.'
     }
@@ -1130,7 +1233,7 @@ try {
     $firstRestoreOutput = (& $scriptPath -UndoFromBackup $firstCollisionBackup.FullName -PolicyPath $collisionPolicyPath -ProfileRoot $collisionProfileRoot -Apply *>&1 | Out-String -Width 4096)
     Assert-TextContains -Text $firstRestoreOutput -Expected 'Restored profile file' -Context 'first backup restore output'
     $restoredCollisionText = [System.IO.File]::ReadAllText($collisionPreferences, $utf8NoBom)
-    Assert-TextDoesNotContain -Text $restoredCollisionText -Unexpected 'second-run' -Context 'restored Preferences from first backup'
+    Assert-TextContains -Text $restoredCollisionText -Expected 'second-run' -Context 'preserved later profile edit'
     if (($restoredCollisionText | ConvertFrom-Json).brave.rewards.enabled -ne $true) {
         throw 'Restoring the first backup did not bring back the original Rewards preference.'
     }
@@ -1191,7 +1294,8 @@ try {
     }
     $bracketBackup = @(Get-ChildItem -LiteralPath $bracketBackupDirectory -Filter 'BraveDebloater-*.json')[0].FullName
     $bracketBackupJson = Get-Content -LiteralPath $bracketBackup -Raw | ConvertFrom-Json
-    if (-not (Test-Path -LiteralPath ([string]@($bracketBackupJson.profileFiles)[0].backupPath))) {
+    $bracketCopy = Join-Path (Join-Path $bracketBackupDirectory "profile-files/$([IO.Path]::GetFileNameWithoutExtension($bracketBackup))") $bracketBackupJson.profileFiles[0].backupPath
+    if (-not (Test-Path -LiteralPath $bracketCopy)) {
         throw 'Profile Preferences backup copy is missing for a bracket path.'
     }
     $bracketRestoreOutput = (& $scriptPath -UndoFromBackup $bracketBackup -PolicyPath $bracketPolicyPath -ProfileRoot $bracketProfileRoot -Apply *>&1 | Out-String -Width 4096)

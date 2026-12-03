@@ -141,7 +141,8 @@ function Resolve-FileSystemLinkPath {
 function Test-PathIsUnderDirectory {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Directory
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [switch]$RejectLinks
     )
 
     $fullPath = Get-FullFileSystemPath -Path $Path
@@ -152,7 +153,20 @@ function Test-PathIsUnderDirectory {
         $fullDirectory = "$fullDirectory$separator"
     }
 
-    return $fullPath.StartsWith($fullDirectory, (Get-FileSystemPathComparison))
+    $comparison = Get-FileSystemPathComparison
+    if (-not $fullPath.StartsWith($fullDirectory, $comparison)) { return $false }
+    if ($RejectLinks) {
+        # A link below the selected root can redirect a later copy or deletion outside it.
+        while ($fullPath -and $fullPath.StartsWith($fullDirectory, $comparison)) {
+            try {
+                if ([System.IO.File]::GetAttributes($fullPath) -band [System.IO.FileAttributes]::ReparsePoint) { return $false }
+            }
+            catch [System.IO.FileNotFoundException] { }
+            catch [System.IO.DirectoryNotFoundException] { }
+            $fullPath = [System.IO.Path]::GetDirectoryName($fullPath)
+        }
+    }
+    return $true
 }
 
 function Get-RequiredPropertyValue {
@@ -243,11 +257,29 @@ function Get-JsonFileContent {
     return (ConvertFrom-JsonText -Json $raw)
 }
 
+function Initialize-UnixFileWriter {
+    if (-not ('BraveDebloater.UnixFileWriter' -as [type])) {
+        Add-Type -LiteralPath (Join-Path $PSScriptRoot 'UnixFileWriter.cs') -ErrorAction Stop
+    }
+}
+
+function Assert-UnixProfileWriteRoot {
+    param([string]$Root)
+
+    if ([IO.Path]::DirectorySeparatorChar -ne '/' -or -not $Root -or -not (Test-IsAdministrator)) { return }
+    $path = Get-FullFileSystemPath $Root
+    if (-not [IO.Directory]::Exists($path)) { return }
+    Initialize-UnixFileWriter
+    try { [BraveDebloater.UnixFileWriter]::CheckProfileRoot($path) }
+    catch { throw "Cannot use the profile root '$path' for an elevated write. Pass its real directory with -ProfileRoot. No policies or profiles were changed. $($_.Exception.GetBaseException().Message)" }
+}
+
 function Set-TextFileContent {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Content,
-        [System.Text.Encoding]$Encoding = $null
+        [System.Text.Encoding]$Encoding = $null,
+        [string]$ProfileRoot
     )
 
     # Brave and most policy readers expect UTF-8 without a byte order mark. Windows PowerShell 5.1
@@ -258,62 +290,23 @@ function Set-TextFileContent {
 
     $fullPath = Get-FullFileSystemPath -Path $Path
     $directory = Split-Path -Parent $fullPath
-    New-DirectoryLiteral -Path $directory
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
+        Initialize-UnixFileWriter
+        if ($ProfileRoot) { $ProfileRoot = Get-FullFileSystemPath $ProfileRoot }
+        [BraveDebloater.UnixFileWriter]::Write($fullPath, $ProfileRoot, $Content, $Encoding)
+        return
+    }
 
-    $tempDirectory = if ([string]::IsNullOrWhiteSpace($directory)) { '.' } else { $directory }
-    $tempPath = Join-Path $tempDirectory ('.{0}.tmp' -f [guid]::NewGuid().ToString('N'))
+    if (-not $ProfileRoot) { New-DirectoryLiteral -Path $directory }
+    $tempPath = Join-Path $directory ('.{0}.tmp' -f [guid]::NewGuid().ToString('N'))
     try {
         [System.IO.File]::WriteAllText($tempPath, $Content, $Encoding)
-        Copy-UnixFileOwnerAndMode -SourcePath $fullPath -DestinationPath $tempPath
         Move-FileLiteral -SourcePath $tempPath -DestinationPath $fullPath
     }
     finally {
         if ([System.IO.File]::Exists($tempPath)) {
             [System.IO.File]::Delete($tempPath)
         }
-    }
-}
-
-function Test-UnixFileModeSupported {
-    # File.GetUnixFileMode needs .NET 7 (PowerShell 7.3 or newer) and a non-Windows host.
-    return ([System.IO.Path]::DirectorySeparatorChar -ne '\' -and $null -ne [System.IO.File].GetMethod('GetUnixFileMode', [type[]]@([string])))
-}
-
-function Copy-UnixFileOwnerAndMode {
-    param(
-        [Parameter(Mandatory = $true)][string]$SourcePath,
-        [Parameter(Mandatory = $true)][string]$DestinationPath
-    )
-
-    # Replacing a file through a temp file would reset its permissions to the umask default and, under
-    # sudo, hand it to root: a 0600 Brave Preferences file would become a world-readable, root-owned one.
-    if (-not (Test-UnixFileModeSupported) -or -not [System.IO.File]::Exists($SourcePath)) {
-        return
-    }
-
-    try {
-        $sourceStat = (Get-Item -LiteralPath $SourcePath -Force).UnixStat
-        $destinationStat = (Get-Item -LiteralPath $DestinationPath -Force).UnixStat
-        $mode = [int][System.IO.File]::GetUnixFileMode($SourcePath)
-        if ($sourceStat.UserId -ne $destinationStat.UserId -or $sourceStat.GroupId -ne $destinationStat.GroupId) {
-            & chown "$($sourceStat.UserId):$($sourceStat.GroupId)" $DestinationPath 2>$null
-            $ownerCopied = $LASTEXITCODE -eq 0
-            $global:LASTEXITCODE = 0
-            if (-not $ownerCopied) {
-                if ($sourceStat.UserId -ne $destinationStat.UserId) {
-                    # Keep the default mode: the original owner may need its "other" bits to read the new file.
-                    return
-                }
-                # Same owner, another group: the new group must not inherit the old group's access (bits 0070),
-                # so it gets what everyone else has (bits 0007).
-                $mode = ($mode -band (-bnot 56)) -bor (($mode -band 7) -shl 3)
-            }
-        }
-        [System.IO.File]::SetUnixFileMode($DestinationPath, [System.IO.UnixFileMode]$mode)
-    }
-    catch {
-        # Best effort. The content swap must not fail because ownership or mode could not be copied.
-        return
     }
 }
 
@@ -403,12 +396,13 @@ function Set-JsonFileContent {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)]$Object,
-        [int]$Depth = 20
+        [int]$Depth = 20,
+        [string]$ProfileRoot
     )
 
     Assert-JsonSerializationDepth -Value $Object -Depth $Depth
     $json = ConvertTo-Json -InputObject $Object -Depth $Depth
-    Set-TextFileContent -Path $Path -Content ($json + [Environment]::NewLine)
+    Set-TextFileContent -Path $Path -Content ($json + [Environment]::NewLine) -ProfileRoot $ProfileRoot
 }
 
 function Get-BraveProcess {

@@ -9,11 +9,19 @@ function Get-Manifest {
     return (Get-JsonFileContent -Path $manifestPath)
 }
 
-function Test-PolicyMandatoryOnly {
-    param($Definition)
+function Get-MacOSSkippedPolicies {
+    param($Support, [string[]]$Names, [switch]$RecommendedOnly)
 
-    $property = if ($null -ne $Definition) { $Definition.PSObject.Properties['mandatoryOnly'] } else { $null }
-    return ($null -ne $property -and $property.Value -eq $true)
+    $skipped = [ordered]@{}
+    foreach ($name in $Names) {
+        if ($Support.unsupported -contains $name) {
+            $skipped[$name] = 'Brave does not support this policy on macOS.'
+        }
+        elseif ($RecommendedOnly -and $Support.recommended -notcontains $name) {
+            $skipped[$name] = 'Requires a configuration profile on macOS.'
+        }
+    }
+    return $skipped
 }
 
 function Get-DeprecatedPolicyNames {

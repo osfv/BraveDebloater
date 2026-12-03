@@ -65,6 +65,50 @@ jobs:
           ./scripts/Build-Launcher.ps1 -Version 0.0.0 -OutputPath launcher/BraveDebloat.exe
           ./scripts/Test-Launcher.ps1 -LauncherPath launcher/BraveDebloat.exe
 
+  macos-brave:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node for the browser policy probe
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install Brave Stable on the disposable runner
+        if: runner.environment == 'github-hosted'
+        run: test -x "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" || brew install --cask brave-browser
+
+      - name: Read current-user policies in Brave before and after undo
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $browser = '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'
+          foreach ($path in @("$HOME/Library/Preferences/com.brave.Browser.plist", "$HOME/Library/Application Support/BraveSoftware/Brave-Browser", '/Library/Managed Preferences/com.brave.Browser.plist', "/Library/Managed Preferences/$env:USER/com.brave.Browser.plist")) {
+            if (Test-Path -LiteralPath $path) { throw "Expected a clean CI account. Found $path." }
+          }
+          $backup = Join-Path $env:RUNNER_TEMP 'brave-smoke-backups'
+          try {
+            ./Invoke-BraveDebloat.ps1 -OnlyFeature SearchSuggestions,Wallet -Apply -BackupDirectory $backup
+            $policies = node ./tests/Read-BraveSmokePolicies.mjs $browser | ConvertFrom-Json
+            $search = $policies.SearchSuggestEnabled
+            if ($search.value -isnot [bool] -or $search.value -ne $false -or $search.level -cne 'recommended' -or $search.source -cne 'platform' -or $search.error -or $search.ignored) {
+              throw "Brave did not accept the recommended search policy: $($search | ConvertTo-Json -Compress)"
+            }
+            if ($null -ne $policies.BraveWalletDisabled) { throw 'Brave received the mandatory-only Wallet policy.' }
+          }
+          finally {
+            if (Get-ChildItem -LiteralPath $backup -Filter 'BraveDebloater-*.json' -ErrorAction SilentlyContinue) {
+              ./Invoke-BraveDebloat.ps1 -UndoFromBackup Latest -Apply -BackupDirectory $backup
+            }
+          }
+          $restored = node ./tests/Read-BraveSmokePolicies.mjs $browser | ConvertFrom-Json
+          if ($null -ne $restored.SearchSuggestEnabled) { throw 'Brave still reports the search policy after undo.' }
+
   source-validation:
     runs-on: ubuntu-latest
     timeout-minutes: 10

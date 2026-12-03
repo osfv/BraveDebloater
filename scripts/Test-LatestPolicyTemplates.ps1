@@ -184,10 +184,15 @@ try {
     $admxText = Read-ZipEntryText -Zip $zip -EntryName 'windows/admx/brave.admx'
     [xml]$admx = $admxText
     $templatePolicies = @{}
+    $recommendedPolicies = @{}
     $deprecatedInTemplate = @{}
     foreach ($node in $admx.SelectNodes('//policy')) {
         $templatePolicyName = [string]$node.GetAttribute('name')
-        if ([string]::IsNullOrWhiteSpace($templatePolicyName) -or $templatePolicyName -match '_recommended$') {
+        if ($templatePolicyName -match '^(.+)_recommended$') {
+            $recommendedPolicies[$Matches[1]] = $true
+            continue
+        }
+        if ([string]::IsNullOrWhiteSpace($templatePolicyName)) {
             continue
         }
         $templatePolicies[$templatePolicyName] = $node
@@ -207,6 +212,10 @@ try {
             throw "Manifest policy '$policyName' is marked deprecated in the official Brave ADMX template."
         }
         Assert-AdmxValueType -PolicyName $policyName -Policy $manifest.policies.$policyName -Node $templatePolicies[$policyName]
+        if ($manifest.macOSPolicySupport.unsupported -notcontains $policyName -and
+            $recommendedPolicies.ContainsKey($policyName) -ne ($manifest.macOSPolicySupport.recommended -contains $policyName)) {
+            throw "Check macOS recommended support for '$policyName' against its release policy definition. The Brave ADMX recommended entry disagrees with the manifest."
+        }
     }
 
     $deprecatedPolicyNames = @()

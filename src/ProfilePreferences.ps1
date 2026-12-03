@@ -27,7 +27,7 @@ function Set-JsonPathValue {
     param(
         [Parameter(Mandatory = $true)]$Object,
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)]$Value,
+        [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][AllowEmptyCollection()]$Value,
         [bool]$CreateMissing = $false
     )
 
@@ -63,6 +63,76 @@ function Set-JsonPathValue {
     return $true
 }
 
+function Get-ProfileRestorePlan {
+    param($ProfileFile, [string]$Source, $Manifest)
+
+    $target = [string]$ProfileFile.originalPath
+    try {
+        $originalText = Get-Utf8FileContent -Path $Source
+        if (-not $originalText.TrimStart().StartsWith('{')) { throw 'Expected a JSON object in the saved copy.' }
+        $original = ConvertFrom-JsonText -Json $originalText
+        $legacy = $null -eq $ProfileFile.PSObject.Properties['changedPreferences']
+        try { $currentText = Get-Utf8FileContent -Path $target }
+        catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+            if ($legacy) { throw }
+            $currentText = $null
+        }
+        if ($null -ne $currentText) {
+            if (-not $currentText.TrimStart().StartsWith('{')) { throw 'Expected a JSON object in the live file.' }
+            $current = ConvertFrom-JsonText -Json $currentText
+        }
+        if ($legacy) {
+            # A later edit to an unselected feature can also match its debloat value.
+            $content = if (-not [string]::Equals($originalText, $currentText, [StringComparison]::Ordinal)) { $originalText }
+            return [pscustomobject]@{ Path = $target; Before = $currentText; Content = $content; Legacy = $true }
+        }
+        if ($null -ne $currentText -and (Test-JsonDatesMayChange) -and ((Test-JsonValueContainsDate $original) -or (Test-JsonValueContainsDate $current))) {
+            throw 'Use PowerShell 7.5 or newer to preserve date strings.'
+        }
+    }
+    catch {
+        throw "Cannot safely restore Preferences at '$target': $($_.Exception.Message) The saved copy is '$Source'."
+    }
+
+    $patches = $ProfileFile.changedPreferences
+    if ($patches -isnot [System.Collections.IList] -or $patches.Count -eq 0) { throw 'Invalid changedPreferences in the profile backup.' }
+    $changed = $false
+    foreach ($patch in $patches) {
+        $path = Get-RequiredPropertyValue -Object $patch -Name path -Context 'Profile backup patch'
+        if ($Manifest.profilePreferencePatches.path -cnotcontains $path -or $path -match 'shield') { throw "Unrecognized profile backup preference '$path'." }
+        $applied = Get-RequiredPropertyValue -Object $patch -Name value -Context 'Profile backup patch'
+        if ($null -eq $currentText) { continue }
+        $before = Get-JsonPathResult -Object $original -Path $path
+        $now = Get-JsonPathResult -Object $current -Path $path
+        if ($before.blocked -or -not $now.exists -or -not (Test-JsonValuesEqual $now.value $applied)) { continue }
+        if ($before.exists) {
+            if (Test-JsonValuesEqual $before.value $now.value) { continue }
+            [void](Set-JsonPathValue -Object $current -Path $path -Value $before.value)
+        }
+        else {
+            # Remove only empty ancestors created by the original patch; keep later siblings and existing empty objects.
+            $childPath = $path
+            do {
+                $dot = $childPath.LastIndexOf('.')
+                $parent = if ($dot -ge 0) { (Get-JsonPathResult $current $childPath.Substring(0, $dot)).value } else { $current }
+                $parent.PSObject.Properties.Remove($childPath.Substring($dot + 1))
+                if ($dot -lt 0 -or @($parent.PSObject.Properties).Count -gt 0) { break }
+                $childPath = $childPath.Substring(0, $dot)
+            } until ((Get-JsonPathResult $original $childPath).exists)
+        }
+        $changed = $true
+    }
+    $content = $null
+    if ($changed) {
+        if (Test-JsonValuesEqual $current $original) { $content = $originalText }
+        else {
+            Assert-JsonSerializationDepth -Value $current -Depth 100
+            $content = (ConvertTo-Json -InputObject $current -Depth 100) + [Environment]::NewLine
+        }
+    }
+    return [pscustomobject]@{ Path = $target; Before = $currentText; Content = $content; Legacy = $false }
+}
+
 function Get-BraveProfilePreferenceFiles {
     param([string]$Root)
 
@@ -77,12 +147,22 @@ function Get-BraveProfilePreferenceFiles {
     Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
         ForEach-Object {
             $preferencesPath = Join-Path $_.FullName 'Preferences'
-            if (Test-Path -LiteralPath $preferencesPath) {
+            if (Test-Path -LiteralPath $preferencesPath -PathType Leaf) {
                 [void]$files.Add($preferencesPath)
             }
         }
 
     return $files.ToArray()
+}
+
+function Get-SelectedProfilePreferencePatches {
+    param($Manifest, [string[]]$SelectedFeatureIds, [switch]$UseFeatureFilter)
+
+    foreach ($patch in $Manifest.profilePreferencePatches) {
+        if (-not $UseFeatureFilter -or [string]::IsNullOrWhiteSpace([string]$patch.feature) -or $SelectedFeatureIds -contains $patch.feature) {
+            $patch
+        }
+    }
 }
 
 function Invoke-ProfilePreferenceCleanup {
@@ -95,9 +175,12 @@ function Invoke-ProfilePreferenceCleanup {
         [switch]$UseFeatureFilter,
         [switch]$DoApply,
         [System.Collections.Generic.List[object]]$ReportRows,
-        [System.Collections.Generic.List[string]]$UpdatedFiles
+        [System.Collections.Generic.List[string]]$UpdatedFiles,
+        [object[]]$Patches = @(Get-SelectedProfilePreferencePatches $Manifest $SelectedFeatureIds -UseFeatureFilter:$UseFeatureFilter),
+        [switch]$CheckForChanges
     )
 
+    if ($Patches.Count -eq 0) { return }
     # Skips must reach the report too, or a standalone report would hide that cleanup did not run.
     $addSkippedRow = {
         param($Label, $Name, $Reason)
@@ -121,7 +204,7 @@ function Invoke-ProfilePreferenceCleanup {
     }
 
     if (Test-BraveUsingProfileRoot -Root $Root) {
-        if ($DoApply) {
+        if ($DoApply -or $CheckForChanges) {
             Write-Warning 'Brave is running, so profile preference cleanup was skipped. Close Brave, then rerun with -IncludeProfilePreferences -Apply.'
             & $addSkippedRow 'Profile preferences' $Root 'Brave was running; close it and rerun.'
             return
@@ -130,17 +213,14 @@ function Invoke-ProfilePreferenceCleanup {
     }
 
     $profileBackups = New-Object System.Collections.Generic.List[object]
-    $patches = @($Manifest.profilePreferencePatches)
-    if ($UseFeatureFilter) {
-        $patches = @($patches | Where-Object {
-                $featureId = [string]$_.feature
-                [string]::IsNullOrWhiteSpace($featureId) -or ($SelectedFeatureIds -contains $featureId)
-            })
-    }
-
     $datesMayChange = Test-JsonDatesMayChange
 
     foreach ($file in $files) {
+        if (-not (Test-PathIsUnderDirectory -Path $file -Directory $Root -RejectLinks)) {
+            Write-Warning "Skipped linked profile file '$file'. Pass its real profile root to select it."
+            & $addSkippedRow 'Profile preferences' $file 'Linked profile path.'
+            continue
+        }
         if (-not $DoApply) {
             Write-DryRun "Would inspect profile file $file."
         }
@@ -160,7 +240,7 @@ function Invoke-ProfilePreferenceCleanup {
             continue
         }
 
-        if ($json -isnot [System.Management.Automation.PSCustomObject]) {
+        if ($json -isnot [System.Management.Automation.PSCustomObject] -or -not $raw.TrimStart().StartsWith('{')) {
             Write-Warning "Skipping invalid profile Preferences file: $file (top-level value is not a JSON object). No changes were made to this file."
             & $addSkippedRow $profileLabel $file 'Invalid Preferences file.'
             continue
@@ -172,7 +252,7 @@ function Invoke-ProfilePreferenceCleanup {
             continue
         }
 
-        $changed = $false
+        $changedPreferences = New-Object System.Collections.Generic.List[object]
         $fileRows = New-Object System.Collections.Generic.List[object]
 
         foreach ($patch in $patches) {
@@ -211,6 +291,7 @@ function Invoke-ProfilePreferenceCleanup {
                 continue
             }
 
+            if ($CheckForChanges) { return $true }
             if (-not $DoApply) {
                 if ($current.exists) {
                     Write-DryRun "Would set $path in $file from '$($current.value)' to '$($patch.value)'."
@@ -223,44 +304,49 @@ function Invoke-ProfilePreferenceCleanup {
             }
 
             if (Set-JsonPathValue -Object $json -Path $path -Value $patch.value -CreateMissing:$createMissing) {
-                $changed = $true
+                [void]$changedPreferences.Add([pscustomobject]@{ path = $path; value = $patch.value })
                 [void]$fileRows.Add((& $newRow $beforeText 'Pending'))
             }
         }
         $pendingStatus = 'Set'
 
-        if ($DoApply -and $changed -and -not $PSCmdlet.ShouldProcess($file, 'Update Brave profile preferences')) {
+        if ($changedPreferences.Count -gt 0 -and -not $PSCmdlet.ShouldProcess($file, 'Update Brave profile preferences')) {
             Write-Step "Skipped profile preferences in $file. No changes were made to this file."
             $pendingStatus = 'Skipped'
         }
-        elseif ($DoApply -and $changed) {
+        elseif ($changedPreferences.Count -gt 0) {
             # Each backup gets its own folder under profile-files/ so a later apply run cannot
             # overwrite the original Preferences copy that an earlier backup still points to.
             $profileBackupDirectory = Get-ProfileBackupDirectory -BackupPath $BackupPath
-            New-DirectoryLiteral -Path $profileBackupDirectory
 
             # Name the copy after its path under the profile root, not the full path, so the backup path stays
             # within the 260-character limit of Windows PowerShell 5.1 file APIs.
             $relativeFile = (Get-FullFileSystemPath -Path $file).Substring((Get-FullFileSystemPath -Path $Root).TrimEnd('\', '/').Length).TrimStart('\', '/')
             $safeName = ($relativeFile -replace '[:\\\/ ]', '_')
-            $profileBackupPath = Join-Path $profileBackupDirectory "$safeName.bak"
+            $copyName = "$safeName.bak"
             # Different profile folders can map to the same safe name (for example 'Profile 1' and
             # 'Profile_1'), so never let one profile's copy overwrite another's in the same backup.
             $copyNumber = 1
-            while (@($profileBackups | Where-Object { $_.backupPath -ieq $profileBackupPath }).Count -gt 0) {
+            while (@($profileBackups | Where-Object { $_.backupPath -ieq $copyName }).Count -gt 0) {
                 $copyNumber++
-                $profileBackupPath = Join-Path $profileBackupDirectory "$safeName-$copyNumber.bak"
+                $copyName = "$safeName-$copyNumber.bak"
             }
+            $profileBackupPath = Join-Path $profileBackupDirectory $copyName
+            if (-not (Test-PathIsUnderDirectory $profileBackupPath (Split-Path -Parent $BackupPath) -RejectLinks)) { throw "Refusing linked profile backup path '$profileBackupPath'." }
             Copy-FileLiteral -SourcePath $file -DestinationPath $profileBackupPath
             [void]$profileBackups.Add([pscustomobject]@{
                 originalPath = $file
-                backupPath = $profileBackupPath
+                backupPath = $copyName
+                changedPreferences = $changedPreferences.ToArray()
             })
 
             # Persist recovery information before each write. A later profile failure must not
             # leave already modified profiles absent from the restore record.
             Update-BackupProfileFiles -BackupPath $BackupPath -ProfileFiles $profileBackups.ToArray()
-            Set-JsonFileContent -Path $file -Object $json -Depth 100
+            if (-not (Test-PathIsUnderDirectory $file $Root -RejectLinks) -or (Get-Utf8FileContent $file) -cne $raw -or (Test-BraveUsingProfileRoot $Root)) {
+                throw "Profile '$file' changed or opened during cleanup. Close Brave and retry."
+            }
+            Set-JsonFileContent -Path $file -Object $json -Depth 100 -ProfileRoot $Root
             Write-Step "Updated profile preferences in $file."
             if ($null -ne $UpdatedFiles) {
                 [void]$UpdatedFiles.Add($file)

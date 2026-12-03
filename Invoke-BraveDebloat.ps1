@@ -51,6 +51,8 @@ param(
 
     [string]$UndoFromBackup,
 
+    [switch]$RestoreLegacyProfileFiles,
+
     [switch]$ListBackups,
 
     [ValidateRange(-1, 36500)]
@@ -95,6 +97,9 @@ try {
     $platformName = Resolve-PlatformName -Name $Platform
 
     Assert-CommandModes -Parameters $PSBoundParameters
+    if ($RestoreLegacyProfileFiles -and -not $UndoFromBackup) {
+        throw '-RestoreLegacyProfileFiles requires -UndoFromBackup. No changes were made.'
+    }
 
     $reportRequested = -not [string]::IsNullOrWhiteSpace($ReportPath)
     if ($reportRequested) {
@@ -129,7 +134,8 @@ try {
         }
     }
     $sudoProfileNote = ''
-    if ([string]::IsNullOrWhiteSpace($ProfileRoot)) {
+    $explicitProfileRoot = -not [string]::IsNullOrWhiteSpace($ProfileRoot)
+    if (-not $explicitProfileRoot) {
         $ProfileRoot = Get-DefaultProfileRoot -PlatformName $platformName -Channel $Channel
         $sudoProfileNote = Get-SudoProfileRootNote -PlatformName $platformName -ProfileRoot $ProfileRoot
     }
@@ -144,7 +150,7 @@ try {
     if ($UndoFromBackup) {
         $allowedUserPolicyPath = if ($userSidSpecified) { Get-RegistryPolicyPath -ScopeName 'CurrentUser' -UserSid $UserSid } else { $null }
         $restoreBackupPath = Resolve-BackupPath -Path $UndoFromBackup -Directory $BackupDirectory
-        Restore-RegistryBackup -BackupPath $restoreBackupPath -Manifest $manifest -ProfileRoot $ProfileRoot -AllowedPolicyPath $PolicyPath -AllowedUserPolicyPath $allowedUserPolicyPath -DoApply:$applyChanges
+        Restore-RegistryBackup -BackupPath $restoreBackupPath -Manifest $manifest -ProfileRoot $ProfileRoot -ExplicitProfileRoot:$explicitProfileRoot -AllowedPolicyPath $PolicyPath -AllowedUserPolicyPath $allowedUserPolicyPath -RestoreLegacyProfileFiles:$RestoreLegacyProfileFiles -DoApply:$applyChanges
         if (-not $applyChanges) {
             if ($isWhatIf) {
                 Write-Step 'Undo preview complete. No files or policies were restored. Rerun with -Apply without -WhatIf to restore the backup.'
@@ -169,7 +175,7 @@ try {
         if ($Apply) {
             Write-Warning '-Doctor is read-only. -Apply was ignored. No policy, backup, or profile files will be changed.'
         }
-        Show-DoctorReport -Manifest $manifest -Features $features -PolicyDefinitions $policyDefinitions -ProfileRoot $ProfileRoot -BackupDirectory $BackupDirectory -PlatformName $platformName -PolicyPath $PolicyPath
+        Show-DoctorReport -Manifest $manifest -Features $features -PolicyDefinitions $policyDefinitions -ProfileRoot $ProfileRoot -BackupDirectory $BackupDirectory -PlatformName $platformName -PolicyPath $PolicyPath -Channel $Channel
         return
     }
 
@@ -209,8 +215,10 @@ try {
     $featureExcludeNames = if ($onlyFeatureMode) { @() } else { $normalizedExcludeFeature }
     $selectedFeatureIds = @(Resolve-FeatureSelection -Features $features -FeatureMap $featureMap -PolicyNames $policyNames -PresetName $featurePresetName -IncludeNames $featureIncludeNames -ExcludeNames $featureExcludeNames -UsePrompt:$Customize)
 
+    $shieldPolicyNames = @()
     if ($LockShields) {
-        foreach ($name in Resolve-PresetPolicies -Name 'ShieldBaseline' -Presets $presets) {
+        $shieldPolicyNames = @(Resolve-PresetPolicies -Name 'ShieldBaseline' -Presets $presets)
+        foreach ($name in $shieldPolicyNames) {
             if (-not $policyNames.Contains($name)) {
                 [void]$policyNames.Add($name)
             }
@@ -242,35 +250,45 @@ try {
 
     Assert-PolicySafety -PolicyNames $policyNames.ToArray() -Manifest $manifest
 
+    $exportRequested = -not [string]::IsNullOrWhiteSpace($ExportPolicyPath)
+    $skippedPolicies = [ordered]@{}
+    if ($platformName -eq 'macOS') {
+        $recommendedOnly = $Scope -eq 'CurrentUser' -and -not $exportRequested
+        $namesToCheck = if ($ListFeatures) { $policyDefinitions.Keys } else { $policyNames }
+        $skippedPolicies = Get-MacOSSkippedPolicies -Support $manifest.macOSPolicySupport -Names $namesToCheck -RecommendedOnly:$recommendedOnly
+    }
+
     if ($ListFeatures) {
-        Show-FeatureList -Features $features -SelectedFeatureIds $selectedFeatureIds
+        Show-FeatureList -Features $features -SelectedFeatureIds $selectedFeatureIds -SkippedPolicies $skippedPolicies
         return
     }
 
-    # macOS applies current-user policies as recommended, a level Brave rejects for some policies.
-    # Checked before -List so the listed plan is the one that runs. Exports keep these policies.
-    $exportRequested = -not [string]::IsNullOrWhiteSpace($ExportPolicyPath)
-    $skippedPolicyNames = New-Object System.Collections.Generic.List[string]
-    if (-not $exportRequested -and (Get-PolicyTarget -PlatformName $platformName -ScopeName $Scope -OverridePath $PolicyPath -UserSid $UserSid -ReadOnly).Kind -eq 'MacOSDefaults') {
-        foreach ($name in @($policyNames | Where-Object { Test-PolicyMandatoryOnly -Definition $policyDefinitions[$_] })) {
+    if ($skippedPolicies.Count -gt 0) {
+        foreach ($name in $skippedPolicies.Keys) {
             [void]$policyNames.Remove($name)
-            [void]$skippedPolicyNames.Add($name)
-            Write-Step "Skipped $($name): Brave accepts it only as a mandatory policy, and macOS applies current-user policies as recommended. To include it, add -ExportPolicyPath ./brave.mobileconfig to this command without -Apply, then open that file and install it in System Settings > General > Device Management. The profile applies to every user on this Mac. $(Get-ConfigurationProfileReplaceNote)"
+        }
+        foreach ($group in @($skippedPolicies.GetEnumerator() | Group-Object Value)) {
+            Write-Step "Skipped $($group.Group.Key -join ', '). $($group.Name)"
+        }
+        if (@($skippedPolicies.Keys | Where-Object { $manifest.macOSPolicySupport.unsupported -notcontains $_ }).Count -gt 0) {
+            Write-Step "To set mandatory policies, run your selection with -ExportPolicyPath ./brave.mobileconfig, then install the profile in System Settings > General > Device Management. It applies to every user on this Mac. $(Get-ConfigurationProfileReplaceNote)"
         }
     }
+    if ($platformName -eq 'macOS' -and $exportRequested -and $policyNames.Count -eq 0) {
+        throw 'None of the selected policies can be exported for macOS. Choose a feature with a supported policy. No export file was written.'
+    }
 
+    # A listed mobile policy plan must be deployable through the same MDM export.
+    Assert-MobilePolicySupport -PlatformName $platformName -PolicyNames (@($policyNames.ToArray()) + @($dnsRemovePolicyNames.ToArray())) -Manifest $manifest
+
+    $profilePatches = @(if ($IncludeProfilePreferences) {
+        Get-SelectedProfilePreferencePatches $manifest $selectedFeatureIds -UseFeatureFilter:$customFeatureRequested
+    })
     if ($List) {
-        Show-PolicyList -PolicyNames $policyNames.ToArray() -PolicyDefinitions $policyDefinitions -RemoveNames $dnsRemovePolicyNames.ToArray()
+        Show-PolicyList -PolicyNames $policyNames.ToArray() -PolicyDefinitions $policyDefinitions -RemoveNames $dnsRemovePolicyNames.ToArray() -SkippedCount $skippedPolicies.Count
         if ($IncludeProfilePreferences) {
             Write-Step 'Profile preference patches that would be considered:'
-            $patchesToList = @($manifest.profilePreferencePatches)
-            if ($customFeatureRequested) {
-                $patchesToList = @($patchesToList | Where-Object {
-                        $featureId = [string]$_.feature
-                        [string]::IsNullOrWhiteSpace($featureId) -or ($selectedFeatureIds -contains $featureId)
-                    })
-            }
-            Show-ProfilePreferencePatchList -Patches $patchesToList
+            Show-ProfilePreferencePatchList -Patches $profilePatches
         }
         return
     }
@@ -281,7 +299,7 @@ try {
         Write-Warning '-ExportPolicyPath only writes the export file. -Apply was ignored and the policy target was not changed.'
     }
     $writesPolicyTarget = $applyChanges -and -not $exportRequested
-    $policyTarget = Get-PolicyTarget -PlatformName $platformName -ScopeName $Scope -OverridePath $PolicyPath -UserSid $UserSid -Apply:$writesPolicyTarget -ReadOnly:(-not $writesPolicyTarget)
+    $policyTarget = Get-PolicyTarget -PlatformName $platformName -ScopeName $Scope -OverridePath $PolicyPath -UserSid $UserSid -Channel $Channel -Apply:$writesPolicyTarget -ReadOnly:$exportRequested
     if ($policyTarget.Kind -eq 'MobileMDM' -and $writesPolicyTarget) {
         throw "$platformName policies require MDM deployment. This script can list or export the selected policies, but it cannot apply them on-device."
     }
@@ -299,10 +317,6 @@ try {
         Assert-PolicyOutputPath -ParameterName 'ReportPath' -Path $ReportPath -Target $policyTarget
     }
 
-    # Enforce the iOS/iPadOS MDM allowlist for every run (dry-run, apply, and export) so the
-    # preview never implies on-device support for policies Brave's mobile MDM cannot accept.
-    Assert-MobilePolicySupport -PlatformName $platformName -PolicyNames (@($policyNames.ToArray()) + @($dnsRemovePolicyNames.ToArray())) -Manifest $manifest
-
     if ($exportRequested) {
         $payload = Get-PolicyPayload -PolicyNames $policyNames.ToArray() -PolicyDefinitions $policyDefinitions
         # Validate the format even during a preview, but do not create or overwrite files.
@@ -318,7 +332,10 @@ try {
                 if ($platformName -eq 'macOS') { "Open that file and install it in System Settings > General > Device Management, or with your MDM. It applies to every user on this Mac, so macOS asks for an administrator password. $(Get-ConfigurationProfileReplaceNote)" }
                 else { "Install that profile with your MDM or device manager. $(Get-ConfigurationProfileReplaceNote)" }
             }
-            default { 'Apply that file with your device or policy manager.' }
+            default {
+                if ($platformName -eq 'iOS') { 'Assign these settings to Brave as managed app configuration in your MDM.' }
+                else { 'Apply that file with your device or policy manager.' }
+            }
         }
         Write-Step "Exported $($policyNames.Count) policy value(s) for $platformName to $ExportPolicyPath. $exportHint"
         if ($dnsRemovePolicyNames.Count -gt 0) {
@@ -347,13 +364,23 @@ try {
     if ($policyTarget.Kind -eq 'JsonFile' -and [string]::IsNullOrWhiteSpace($PolicyPath)) {
         Write-Step 'Linux has no per-user Brave policies: this file applies to every user on this computer as mandatory policy.'
     }
-    if ($LockShields) {
+    $shieldsSkipped = @($shieldPolicyNames | Where-Object { $skippedPolicies.Contains($_) }).Count -gt 0
+    if ($shieldsSkipped) {
+        Write-Step 'Shield baseline: skipped. Locking Shields requires a configuration profile on macOS.'
+    }
+    elseif ($LockShields) {
         Write-Step 'Shield baseline: enabled. Brave will keep ad blocking, standard fingerprinting protection, HTTPS upgrades, and referrer capping on by policy.'
     }
     else {
         Write-Step 'Shield baseline: not locked. This run will still refuse policies that disable or whitelist Brave Shields.'
     }
     if ($null -ne $dnsPlan) {
+        if ($skippedPolicies.Contains('DnsOverHttpsMode')) {
+            $dnsPlan.Summary = 'Skipped. Setting DNS over HTTPS requires a configuration profile on macOS.'
+        }
+        elseif ($policyTarget.Kind -eq 'MacOSDefaults' -and $DnsOverHttps -eq 'Unmanaged') {
+            $dnsPlan.Summary = 'Unmanaged. Remove saved DNS policies from this account. Update the installed profile to change managed DNS settings.'
+        }
         Write-Step "DNS over HTTPS: $($dnsPlan.Summary)"
     }
     if ($customFeatureRequested) {
@@ -383,8 +410,25 @@ try {
         }
     }
 
-    if ($IncludeProfilePreferences -and $applyChanges -and $NoBackup) {
+    $reportRows = $null
+    if ($reportRequested) {
+        $reportRows = New-Object System.Collections.Generic.List[object]
+    }
+    $runProfileCleanup = $profilePatches.Count -gt 0
+    if ($runProfileCleanup -and $applyChanges -and $NoBackup) {
         throw 'Profile preference cleanup requires backups. Remove -NoBackup, or omit -IncludeProfilePreferences and apply policy-only changes.'
+    }
+    if ($runProfileCleanup -and -not [string]::IsNullOrWhiteSpace($ProfileRoot)) {
+        try { Assert-UnixProfileWriteRoot -Root $ProfileRoot }
+        catch {
+            # A skipped or unchanged profile needs no write access.
+            if (Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -Patches $profilePatches -CheckForChanges -ReportRows $reportRows 6>$null) { throw }
+            $runProfileCleanup = $false
+            Write-Step 'Profile preference cleanup was skipped.'
+        }
+    }
+    elseif ($IncludeProfilePreferences -and $profilePatches.Count -eq 0) {
+        Write-Step 'The selected features have no profile preferences to change.'
     }
 
     $obsoletePolicyNames = New-Object System.Collections.Generic.List[string]
@@ -396,7 +440,7 @@ try {
                 [void]$obsoletePolicyNames.Add($name)
             }
             # A skipped policy that an earlier version wrote keeps showing an error in brave://policy.
-            foreach ($name in @(Get-PresentPolicyNames -Target $policyTarget -PolicyNames $skippedPolicyNames.ToArray())) {
+            foreach ($name in @(Get-PresentPolicyNames -Target $policyTarget -PolicyNames @($skippedPolicies.Keys))) {
                 [void]$rejectedPolicyNames.Add($name)
             }
             foreach ($name in @(Get-PresentPolicyNames -Target $policyTarget -PolicyNames $dnsRemovePolicyNames.ToArray())) {
@@ -420,7 +464,7 @@ try {
     }
 
     # Skipping can leave a run with no policy to set, nothing to remove, and no profile cleanup.
-    $nothingToDo = $skippedPolicyNames.Count -gt 0 -and $backupPolicyNames.Count -eq 0 -and -not $IncludeProfilePreferences
+    $nothingToDo = $skippedPolicies.Count -gt 0 -and $backupPolicyNames.Count -eq 0 -and -not $runProfileCleanup
 
     $backupPath = $null
     if ($applyChanges -and -not $NoBackup -and -not $nothingToDo) {
@@ -442,7 +486,6 @@ try {
         $currentPolicyValues = Get-PolicyValueMap -Target $policyTarget -PolicyNames $policyNames.ToArray()
     }
 
-    $reportRows = New-Object System.Collections.Generic.List[object]
     $removalCurrentValues = $null
     $removalNames = @(@($obsoletePolicyNames) + @($rejectedPolicyNames) + @($dnsPresentRemovals))
     if ($reportRequested -and $removalNames.Count -gt 0 -and $policyTarget.Kind -ne 'MobileMDM') {
@@ -458,8 +501,8 @@ try {
     }
 
     if ($reportRequested) {
-        foreach ($policyName in $skippedPolicyNames) {
-            [void]$reportRows.Add([pscustomobject]@{ Kind = 'PolicySkipped'; Name = $policyName; Feature = [string]$policyFeatureLabels[$policyName]; Reason = 'Skipped: Brave accepts it only as a mandatory policy.'; Before = ''; NewValue = ''; Status = 'Skipped' })
+        foreach ($policyName in $skippedPolicies.Keys) {
+            [void]$reportRows.Add([pscustomobject]@{ Kind = 'PolicySkipped'; Name = $policyName; Feature = [string]$policyFeatureLabels[$policyName]; Reason = $skippedPolicies[$policyName]; Before = ''; NewValue = ''; Status = 'Skipped' })
         }
     }
 
@@ -496,7 +539,7 @@ try {
 
     $removalGroups = @(
         @{ Names = $obsoletePolicyNames; Kind = 'obsolete policy'; Why = 'because Brave marks it obsolete'; Done = 'Removed obsolete {0}.'; Noun = 'obsolete leftover(s)'; Feature = ''; Reason = 'Brave marks this policy obsolete.'; Removed = 0 },
-        @{ Names = $rejectedPolicyNames; Kind = 'rejected policy'; Why = 'because Brave rejects it as a recommended policy'; Done = 'Removed {0}, which Brave rejected as a recommended policy.'; Noun = 'rejected value(s)'; Feature = ''; Reason = 'Brave accepts this policy only as mandatory.'; Removed = 0 },
+        @{ Names = $rejectedPolicyNames; Kind = 'rejected policy'; Why = 'because Brave does not accept it at this target'; Done = 'Removed rejected policy {0}.'; Noun = 'rejected value(s)'; Feature = ''; Reason = 'Brave does not accept this policy at this target.'; Removed = 0 },
         @{ Names = $dnsPresentRemovals; Kind = 'DNS policy'; Why = 'so Brave settings control it again'; Done = 'Removed {0}.'; Noun = 'DNS policy value(s)'; Feature = 'DNS over HTTPS'; Reason = 'Removed so Brave settings control DNS again.'; Removed = 0 }
     )
     foreach ($group in $removalGroups) {
@@ -525,12 +568,8 @@ try {
     }
 
     $updatedProfileFiles = New-Object System.Collections.Generic.List[string]
-    if ($IncludeProfilePreferences) {
-        $profileReportRows = $null
-        if ($reportRequested) {
-            $profileReportRows = $reportRows
-        }
-        Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -BackupPath $backupPath -SelectedFeatureIds $selectedFeatureIds -UseFeatureFilter:$customFeatureRequested -DoApply:$applyChanges -ReportRows $profileReportRows -UpdatedFiles $updatedProfileFiles
+    if ($runProfileCleanup) {
+        Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -BackupPath $backupPath -Patches $profilePatches -DoApply:$applyChanges -ReportRows $reportRows -UpdatedFiles $updatedProfileFiles
     }
 
     $obsoletePlanSummary = -join @($removalGroups | Where-Object { $_.Names.Count -gt 0 } | ForEach-Object { ", $($_.Names.Count) $($_.Noun) to remove" })
@@ -581,16 +620,22 @@ try {
                 elseif (-not $applyChanges -and $NoBackup) {
                     $undoText = 'Nothing to undo. With -NoBackup, the matching -Apply run writes no backup, so it will have no undo command.'
                 }
+                $profileSkipped = @($reportRows | Where-Object { $_.Kind -like 'Profile*' -and $_.Status -eq 'Skipped' }).Count -gt 0
+                $profileSummary = if (-not $IncludeProfilePreferences) { 'Not included' }
+                    elseif ($profileSkipped -and -not $runProfileCleanup) { "Skipped ($ProfileRoot)" }
+                    elseif ($profileSkipped) { "Included ($ProfileRoot), some cleanup skipped" }
+                    elseif (-not $runProfileCleanup) { 'No eligible changes' }
+                    else { "Included ($ProfileRoot)" }
                 $reportDetails = [ordered]@{
                     'Preset' = if ($onlyFeatureMode) { '(none - OnlyFeature mode)' } else { $Preset }
                     'Platform' = $platformName
                     'Channel' = $Channel
                     'Scope' = $effectiveScope
                     'Policy target' = $policyTarget.Path
-                    'Shield baseline' = if ($LockShields) { 'Locked on by policy' } else { 'Not locked' }
+                    'Shield baseline' = if ($shieldsSkipped) { 'Skipped. Requires a configuration profile.' } elseif ($LockShields) { 'Locked on by policy' } else { 'Not locked' }
                     'DNS over HTTPS' = if ($null -ne $dnsPlan) { $dnsPlan.Summary } else { 'Not managed' }
                     'Features' = if ($customFeatureRequested) { $selectedFeatureIds -join ', ' } else { 'Preset default' }
-                    'Profile preferences' = if (-not $IncludeProfilePreferences) { 'Not included' } elseif (@($reportRows | Where-Object { $_.Kind -eq 'ProfileSkipped' }).Count -gt 0) { "Included ($ProfileRoot), some cleanup skipped" } else { "Included ($ProfileRoot)" }
+                    'Profile preferences' = $profileSummary
                     'Backup' = if ($null -ne $backupPath) { $backupPath } elseif ($nothingToDo) { 'None (nothing to change)' } elseif ($NoBackup) { 'None (-NoBackup)' } else { 'Written on -Apply' }
                 }
                 $report = [pscustomobject]@{

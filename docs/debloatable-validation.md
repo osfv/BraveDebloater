@@ -25,7 +25,7 @@ The manifest version in `config/policies.json` changed from `155.1.99.2` to `156
 [{"url_pattern":"*","blocked_types":["contact_info","payments"]}]
 ```
 
-`AutofillSettings` carries `"mandatoryOnly": true` in the manifest. Brave reports "Policy level is not supported" for it at the Recommended level, which is the only level macOS current-user policies get, so current-user macOS runs skip it and point to a configuration profile. Registry, Linux JSON, and profile-based macOS policies apply it as Mandatory.
+`AutofillSettings` requires mandatory policy. On macOS, install the exported configuration profile to apply it.
 
 The ADML documents `*` as matching all URLs and `contact_info`/`payments` as blocking both filling and saving those data types. This preserves the address/card cleanup without also blocking identity documents, travel, or shopping data. The ADMX stores the rule as JSON text in a registry `REG_SZ`; Linux and Android exports use a native JSON array, and macOS uses a plist array of dictionaries. The manifest type `Json` selects these platform-specific representations.
 
@@ -63,7 +63,9 @@ Template `159.1.102.46` has no policy for sponsored new tab images, so the `NewT
 
 ## Platform Notes
 
-`Windows`, `macOS`, and `Linux` are validated from the official Brave ADMX template. Brave documents desktop support for Chromium policies plus Brave-specific policies, and documents native policy storage for macOS and Linux.
+The Brave ADMX supplies the desktop policy names and value types. For macOS, the release definitions also supply `supported_on` and `features.can_be_recommended`. The manifest records the resulting exceptions in `macOSPolicySupport`. Check these lists when updating the template version. [Brave 1.102.46 policy definitions](https://github.com/brave/brave-core/tree/v1.102.46/components/policy/resources/templates/policy_definitions/BraveSoftware) · [Chromium 159.0.8154.34 policy definitions](https://github.com/chromium/chromium/tree/159.0.8154.34/components/policy/resources/templates/policy_definitions)
+
+For this release, six manifest policies support the Recommended level on macOS. Current-user runs can set these through `defaults`. All 13 Standard policies, both DNS controls, and the Shield baseline require a configuration profile. `BackgroundModeEnabled` supports Windows and Linux only, so it is skipped even in a macOS profile export. [Brave Wallet policy](https://github.com/brave/brave-core/blob/v1.102.46/components/policy/resources/templates/policy_definitions/BraveSoftware/BraveWalletDisabled.yaml) · [Background mode policy](https://github.com/chromium/chromium/blob/159.0.8154.34/components/policy/resources/templates/policy_definitions/Miscellaneous/BackgroundModeEnabled.yaml)
 
 `Android` is marked `mdm-no-template`. Brave documents Android as MDM-controlled and says it does not currently provide MDM templates for Android.
 
@@ -86,6 +88,7 @@ It checks that:
 
 - the zip `VERSION` is not older than the manifest version. A newer zip passes with a warning because the `latest` download moves with every Brave release; pass `-RequireVersionMatch` for release checks that must match exactly;
 - every manifest policy exists in `windows/admx/brave.admx` and is not under `DeprecatedPolicies`;
+- each macOS-supported policy's recommended status matches the corresponding ADMX recommended entry;
 - every manifest `DWord` value fits the ADMX definition: `0`/`1` only for boolean policies (`enabledValue`/`disabledValue`), and other values only when listed as an `enum` item or inside the `minValue`/`maxValue` range of a `decimal` element. This matters because the Linux JSON and macOS plist writers emit `0`/`1` as booleans, which Brave rejects for integer policies;
 - every manifest `String` policy is a `text` element in the ADMX, or a string `enum` that lists the manifest value;
 - every manifest `Json` policy contains an array or object and has an ADMX text element for its serialized registry value; the local manifest check also verifies the exact Autofill rule;
