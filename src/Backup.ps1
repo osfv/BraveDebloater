@@ -566,6 +566,72 @@ function New-BackupPath {
     return (Join-Path $Directory "BraveDebloater-$timestamp-$suffix.json")
 }
 
+function New-LegacyProfileRecoveryCopy {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content,
+        [Parameter(Mandatory = $true)][string]$BackupPath,
+        [Parameter(Mandatory = $true)][string]$ProfileRoot
+    )
+
+    $livePath = Get-FullFileSystemPath $Path
+    $root = Get-FullFileSystemPath $ProfileRoot
+    if (-not (Test-PathIsUnderDirectory $livePath $root -RejectLinks)) { throw "Refusing linked profile path '$livePath'." }
+    $directory = Split-Path -Parent (Get-FullFileSystemPath $BackupPath)
+    $profile = [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($livePath)) -replace '[^a-zA-Z0-9._-]', '_'
+    $profile = $profile.Substring(0, [Math]::Min(32, $profile.Length))
+    $fileName = 'Preferences-before-undo-{0}-{1}.bak' -f $profile, [guid]::NewGuid().ToString('N')
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # MAX_PATH includes the terminating NUL. Keep a random stem even when the profile label must shrink.
+        $maxNameLength = 259 - $directory.TrimEnd('\').Length - 1
+        if ($maxNameLength -gt 4 -and $fileName.Length -gt $maxNameLength) {
+            $stem = [IO.Path]::GetRandomFileName().Substring(0, 8) + '-' + $profile
+            $stemLength = [Math]::Min($stem.Length, $maxNameLength - 4)
+            $fileName = $stem.Substring(0, $stemLength).TrimEnd('-') + '.bak'
+        }
+    }
+    $copy = Join-Path $directory $fileName
+    $unix = [IO.Path]::DirectorySeparatorChar -eq [char]'/'
+    if ($unix) {
+        Initialize-UnixFileWriter
+        $bytes = [BraveDebloater.UnixFileWriter]::ReadProfileBytes($livePath, $root)
+    }
+    else { $bytes = [IO.File]::ReadAllBytes($livePath) }
+
+    # Compare the same snapshot we save; the original encoding and BOM must survive recovery.
+    $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes), [Text.Encoding]::UTF8, $true)
+    try {
+        if (-not [string]::Equals($reader.ReadToEnd(), $Content, [StringComparison]::Ordinal)) {
+            throw "Profile file '$livePath' changed while preparing Undo. Close Brave and retry."
+        }
+    }
+    finally { $reader.Dispose() }
+
+    if ($unix) {
+        $copy = [BraveDebloater.UnixFileWriter]::CreatePrivateCopy($copy, $bytes)
+    }
+    else {
+        # A custom backup directory can be shared. Set a private ACL when the file is created.
+        $acl = [Security.AccessControl.FileSecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity.User, 'FullControl', 'Allow')) }
+        finally { $identity.Dispose() }
+        $stream = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            [IO.FileStream]::new($copy, 'CreateNew', [Security.AccessControl.FileSystemRights]::Write, 'None', 4096, 'None', $acl)
+        }
+        else {
+            [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($copy), 'CreateNew', [Security.AccessControl.FileSystemRights]::Write, 'None', 4096, 'None', $acl)
+        }
+        try {
+            try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
+            finally { $stream.Dispose() }
+        }
+        catch { [IO.File]::Delete($copy); throw }
+    }
+    return $copy
+}
+
 function New-Backup {
     param(
         [string]$Directory,
@@ -709,15 +775,43 @@ function Restore-RegistryBackup {
         $source = Resolve-ProfileBackupCopy $profileFile $BackupPath
         Get-ProfileRestorePlan -ProfileFile $profileFile -Source $source -Manifest $Manifest
     })
-    if ($profilePlans | Where-Object { $null -ne $_.Content -and (-not $_.Legacy -or $RestoreLegacyProfileFiles) }) {
+    $legacyPlans = @($profilePlans | Where-Object { $_.Legacy -and $null -ne $_.Content })
+    $promptForLegacy = $DoApply -and -not $RestoreLegacyProfileFiles -and $legacyPlans.Count -gt 0 -and (Test-LegacyProfileUndoInteractive)
+    foreach ($plan in $legacyPlans) {
+        $plan.Replace = $RestoreLegacyProfileFiles -or ($promptForLegacy -and (Confirm-LegacyProfileReplacement -Path $plan.Path))
+    }
+
+    if ($profilePlans | Where-Object { $null -ne $_.Content -and (-not $_.Legacy -or $_.Replace) }) {
         Assert-UnixProfileWriteRoot -Root $ProfileRoot
     }
 
-    foreach ($policy in @($backup.policies)) {
+    # Finish all choices and save all recovery copies before the first policy or profile change.
+    if ($DoApply) {
+        foreach ($plan in $legacyPlans) {
+            if ($plan.Replace) {
+                if (Test-BraveUsingProfileRoot (Split-Path -Parent (Split-Path -Parent $plan.Path))) {
+                    throw 'Brave opened during restore. Close Brave and retry. No policies or profile settings were changed.'
+                }
+                try {
+                    $recovery = New-LegacyProfileRecoveryCopy -Path $plan.Path -Content $plan.Before -BackupPath $BackupPath -ProfileRoot $ProfileRoot
+                }
+                catch {
+                    throw "Could not save a recovery copy for '$($plan.Path)' beside '$BackupPath'. No policies or profile settings were changed. $($_.Exception.Message)"
+                }
+                Write-Step "Saved current settings for '$($plan.Path)' to '$recovery'."
+            }
+        }
+    }
+
+    $policies = @($backup.policies)
+    $skippedPolicies = 0
+    $skippedProfiles = 0
+    foreach ($policy in $policies) {
         $name = [string]$policy.name
         $existed = [bool]$policy.existed
         $readError = if ($policy.PSObject.Properties['readError']) { [bool]$policy.readError } else { $false }
         if ($readError) {
+            $skippedPolicies++
             Write-Warning "Skipping '$name' because its original value could not be read when the backup was created; leaving the current value untouched."
             continue
         }
@@ -747,6 +841,7 @@ function Restore-RegistryBackup {
 
     foreach ($plan in $profilePlans) {
         if ($null -eq $plan.Before) {
+            $skippedProfiles++
             Write-Step "Skipping missing profile file '$($plan.Path)'."
             continue
         }
@@ -754,14 +849,15 @@ function Restore-RegistryBackup {
             Write-Step "No matching profile changes to undo in $($plan.Path)."
             continue
         }
-        if ($plan.Legacy -and -not $RestoreLegacyProfileFiles) {
-            $reason = "legacy profile file '$($plan.Path)' because the backup did not record which preferences changed. To replace the entire file, preview with -RestoreLegacyProfileFiles, then add -Apply."
-            if ($DoApply) { Write-Warning "Skipped $reason" }
-            else { Write-DryRun "Would skip $reason" }
+        if ($plan.Legacy -and -not $plan.Replace) {
+            $skippedProfiles++
+            if ($promptForLegacy) { Write-Step "Kept current settings in '$($plan.Path)'." }
+            elseif ($DoApply) { Write-Warning "Skipped legacy profile file '$($plan.Path)'. Run Undo in a terminal to choose, or use -RestoreLegacyProfileFiles to replace the entire file." }
+            else { Write-DryRun "Would keep legacy profile file '$($plan.Path)' by default. An interactive -Apply run asks whether to replace it. Preview replacement with -RestoreLegacyProfileFiles." }
             continue
         }
         if (-not $DoApply) {
-            if ($plan.Legacy) { Write-DryRun "Would replace the entire profile file '$($plan.Path)' with its saved copy, overwriting later edits." }
+            if ($plan.Legacy) { Write-DryRun "Would replace the entire profile file '$($plan.Path)' after saving a recovery copy of its current settings." }
             else { Write-DryRun "Would restore changed preferences in $($plan.Path)." }
         }
         else {
@@ -771,6 +867,14 @@ function Restore-RegistryBackup {
             Set-TextFileContent -Path $plan.Path -Content $plan.Content -ProfileRoot $ProfileRoot
             if ($plan.Legacy) { Write-Step "Replaced the entire profile file '$($plan.Path)' with its saved copy." }
             else { Write-Step "Restored profile file $($plan.Path) (changed preferences only)." }
+        }
+    }
+    if ($DoApply) {
+        if ($skippedPolicies -gt 0 -or $skippedProfiles -gt 0) {
+            Write-Step "Undo finished with skips. Processed $($policies.Count - $skippedPolicies) of $($policies.Count) policy entries. Skipped $skippedProfiles of $($profileFiles.Count) profile files."
+        }
+        else {
+            Write-Step 'Undo complete. Restart Brave, then open brave://policy to check the restored policies.'
         }
     }
 }

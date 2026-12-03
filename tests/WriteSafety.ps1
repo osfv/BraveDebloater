@@ -271,19 +271,138 @@ Set-JsonFileContent $portableFile $after
 $legacyLive = Get-Utf8FileContent $portableFile
 $undo = @{ UndoFromBackup = $copiedBackup; ProfileRoot = $portableRoot; PolicyPath = $policyPath }
 $policyBefore = '{"BraveRewardsDisabled":true}'
-Set-TextFileContent $policyPath $policyBefore
-$preview = & $scriptPath @undo *>&1 | Out-String -Width 4096
-if (-not $preview.Contains("Would skip legacy profile file '$portableFile'") -or -not $preview.Contains('-RestoreLegacyProfileFiles') -or
-    (Get-Utf8FileContent $policyPath) -cne $policyBefore -or (Get-Utf8FileContent $portableFile) -cne $legacyLive) { throw 'Legacy undo preview did not preserve or explain the skipped file.' }
-$output = & $scriptPath @undo -Apply *>&1 | Out-String -Width 4096
-if (-not $output.Contains("Skipped legacy profile file '$portableFile'") -or -not $output.Contains('-RestoreLegacyProfileFiles') -or
-    (Get-JsonFileContent $policyPath).PSObject.Properties['BraveRewardsDisabled'] -or (Get-Utf8FileContent $portableFile) -cne $legacyLive) {
-    throw 'Default legacy undo must restore the policy and preserve the later Wallet edit.'
+& {
+    $probe = Join-Path $TempRoot 'unattended-undo.ps1'
+    Set-Content -LiteralPath $probe -Value @'
+param($Entry, $Backup, $Profiles, $Policy, $Terminal)
+$ErrorActionPreference = 'Stop'
+$env:CI = $null
+if ($Terminal -eq 'redirected' -and -not [Console]::IsInputRedirected) { throw 'Expected redirected input.' }
+if ($Terminal -eq 'tty' -and ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)) { throw 'Expected a terminal.' }
+$global:UndoReadAttempts = 0
+function Read-Host { $global:UndoReadAttempts++; throw 'Unexpected unattended prompt.' }
+& $Entry -UndoFromBackup $Backup -ProfileRoot $Profiles -PolicyPath $Policy -Apply *> $null
+if ($global:UndoReadAttempts) { throw 'Unattended Undo tried to read a choice.' }
+'@
+    $shellPath = (Get-Process -Id $PID).Path
+    $arguments = @('-File', $probe, $scriptPath, $copiedBackup, $portableRoot, $policyPath)
+    foreach ($mode in @('redirected', '-NonInteractive', '-NonI')) {
+        Set-TextFileContent $policyPath $policyBefore
+        if ($mode -eq 'redirected') {
+            # A piped "Replace" must never authorize a legacy restore.
+            'Replace' | & $shellPath -NoProfile -ExecutionPolicy Bypass @arguments $mode
+        }
+        elseif ((Resolve-PlatformName -Name Auto) -eq 'Linux' -and (Test-Path -LiteralPath '/usr/bin/script')) {
+            # Supply a real terminal in Linux CI so redirection cannot mask a broken flag check.
+            $words = @($shellPath, '-NoProfile', $mode) + $arguments + 'tty'
+            $quoted = foreach ($word in $words) { "'" + $word.Replace("'", "'\''") + "'" }
+            & /usr/bin/script -qec ($quoted -join ' ') /dev/null
+        }
+        else {
+            & $shellPath -NoProfile -ExecutionPolicy Bypass $mode @arguments 'inherited'
+        }
+        if ($LASTEXITCODE -ne 0 -or (Get-Utf8FileContent $portableFile) -cne $legacyLive -or
+            (Get-JsonFileContent $policyPath).PSObject.Properties['BraveRewardsDisabled']) {
+            throw "Unattended Undo failed to restore only the policy in mode $mode."
+        }
+    }
 }
-$preview = & $scriptPath @undo -RestoreLegacyProfileFiles -Apply -WhatIf *>&1 | Out-String -Width 4096
-if (-not $preview.Contains('Would replace the entire profile file') -or (Get-Utf8FileContent $portableFile) -cne $legacyLive) { throw 'Whole-file recovery preview failed.' }
-$output = & $scriptPath @undo -RestoreLegacyProfileFiles -Apply *>&1 | Out-String -Width 4096
-if (-not $output.Contains('Replaced the entire profile file') -or (Get-Utf8FileContent $portableFile) -cne $portableBefore) { throw 'Could not recover a whole legacy file from a moved backup.' }
+Set-TextFileContent $policyPath $policyBefore
+& {
+    $terminal = @{ Interactive = $true; Answers = (New-Object 'System.Collections.Generic.Queue[string]'); Prompts = (New-Object 'System.Collections.Generic.List[string]') }
+    function Test-FixtureTerminal { return $terminal.Interactive }
+    Set-Alias -Name Test-LegacyProfileUndoInteractive -Value Test-FixtureTerminal
+    function Read-Host {
+        param($Prompt)
+        $terminal.Prompts.Add($Prompt)
+        if ((Get-Utf8FileContent $policyPath) -cne $policyBefore -or (Get-Utf8FileContent $portableFile) -cne $legacyLive) {
+            throw 'Undo wrote changes before all profile choices were made.'
+        }
+        return $terminal.Answers.Dequeue()
+    }
+    function Get-RecoveryCopies { Get-ChildItem -LiteralPath $copiedDir -Recurse -File -Filter 'Preferences-before-undo-*.bak' }
+
+    $preview = & $scriptPath @undo *>&1 | Out-String -Width 4096
+    if (-not $preview.Contains("Would keep legacy profile file '$portableFile' by default") -or -not $preview.Contains('-RestoreLegacyProfileFiles') -or
+        (Get-Utf8FileContent $policyPath) -cne $policyBefore -or (Get-Utf8FileContent $portableFile) -cne $legacyLive) {
+        throw 'Legacy undo preview did not preserve or list the affected file.'
+    }
+    $preview = & $scriptPath @undo -RestoreLegacyProfileFiles -Apply -WhatIf *>&1 | Out-String -Width 4096
+    if (-not $preview.Contains('Would replace the entire profile file') -or (Get-Utf8FileContent $portableFile) -cne $legacyLive) { throw 'Whole-file recovery preview failed.' }
+    if ($terminal.Prompts.Count -ne 0 -or @(Get-RecoveryCopies).Count) { throw 'A preview prompted for input or created a recovery copy.' }
+
+    $terminal.Interactive = $false
+    $output = & $scriptPath @undo -Apply *>&1 | Out-String -Width 4096
+    if (-not $output.Contains("Skipped legacy profile file '$portableFile'") -or -not $output.Contains('-RestoreLegacyProfileFiles') -or
+        -not $output.Contains('Undo finished with skips. Processed 1 of 1 policy entries. Skipped 1 of 1 profile files.') -or
+        (Get-JsonFileContent $policyPath).PSObject.Properties['BraveRewardsDisabled'] -or (Get-Utf8FileContent $portableFile) -cne $legacyLive -or
+        $terminal.Prompts.Count -ne 0 -or @(Get-RecoveryCopies).Count) {
+        throw 'Unattended legacy undo must restore the policy, keep the profile, and report a partial restore.'
+    }
+
+    $terminal.Interactive = $true
+    Set-TextFileContent $policyPath $policyBefore
+    $failure = & {
+        function Deny-RecoveryCopy { throw 'Injected recovery copy failure' }
+        Set-Alias -Name New-LegacyProfileRecoveryCopy -Value Deny-RecoveryCopy
+        Get-OutputGuardMessage ($undo + @{ Apply = $true; RestoreLegacyProfileFiles = $true })
+    }
+    if ($failure -notlike '*Injected recovery copy failure*' -or (Get-Utf8FileContent $portableFile) -cne $legacyLive -or (Get-Utf8FileContent $policyPath) -cne $policyBefore) {
+        throw 'A failed recovery copy must stop Undo before changing policies or profiles.'
+    }
+
+    # Match the saved file against the original bytes, including an optional UTF-8 BOM.
+    [IO.File]::WriteAllText($portableFile, $legacyLive, (New-Object System.Text.UTF8Encoding($true)))
+    $liveHash = (Get-FileHash -LiteralPath $portableFile).Hash
+    $output = & $scriptPath @undo -RestoreLegacyProfileFiles -Apply *>&1 | Out-String -Width 4096
+    $copies = @(Get-RecoveryCopies)
+    if ($copies.Count -ne 1 -or (Get-FileHash -LiteralPath $copies[0].FullName).Hash -ne $liveHash -or -not $output.Contains($copies[0].FullName) -or
+        -not $output.Contains('Replaced the entire profile file') -or (Get-Utf8FileContent $portableFile) -cne $portableBefore -or $terminal.Prompts.Count -ne 0) {
+        throw 'Explicit whole-file recovery must bypass the prompt, restore the backup, and print the verified recovery copy path.'
+    }
+    if ($copies[0].Name -notlike 'Preferences-before-undo-Default-*.bak') { throw 'The recovery filename must identify the selected profile.' }
+    if ([IO.Path]::DirectorySeparatorChar -eq '/' -and ($copies[0].UnixStat.Mode -band 4095) -ne 384) { throw 'The recovery copy must have owner-only read/write permissions (0600).' }
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # A short legacy backup filename can fit where the descriptive recovery filename cannot.
+        $longDirectory = Join-Path $TempRoot ('b' * [Math]::Max(1, 230 - $TempRoot.Length))
+        New-DirectoryLiteral -Path $longDirectory
+        $longBackup = Join-Path $longDirectory 'backup.json'
+        Copy-Item -LiteralPath $copiedBackup -Destination $longBackup
+        $previousCopy = New-LegacyProfileRecoveryCopy -Path $portableFile -Content $portableBefore -BackupPath $longBackup -ProfileRoot $portableRoot
+        $nextCopy = New-LegacyProfileRecoveryCopy -Path $portableFile -Content $portableBefore -BackupPath $longBackup -ProfileRoot $portableRoot
+        if ($nextCopy.Length -ge 260 -or [IO.Path]::GetFileName($nextCopy) -notlike '*Default*' -or $nextCopy -eq $previousCopy -or
+            (Get-Utf8FileContent $previousCopy) -cne $portableBefore -or (Get-Utf8FileContent $nextCopy) -cne $portableBefore) {
+            throw 'Long backup directories must permit distinct, identifiable recovery copies within MAX_PATH.'
+        }
+    }
+    & $scriptPath @undo -Apply *> $null
+    if ($terminal.Prompts.Count -ne 0 -or @(Get-RecoveryCopies).Count -ne 1) { throw 'An already-restored legacy profile prompted or created another copy.' }
+    Set-TextFileContent $portableFile $appliedText
+    & $scriptPath -UndoFromBackup $portableBackup -ProfileRoot $portableRoot -PolicyPath $policyPath -Apply *> $null
+    if ($terminal.Prompts.Count -ne 0 -or (Get-Utf8FileContent $portableFile) -cne $portableBefore) { throw 'A journaled profile must restore without prompting.' }
+
+    # Two differing profiles in the same backup: replace the first and press Enter to keep the second.
+    $otherFile = Join-Path $portableRoot 'Profile 1/Preferences'
+    $otherLive = '{"profile":{"name":"keep this edit"}}'
+    Set-TextFileContent $otherFile $otherLive
+    Set-TextFileContent $portableFile $legacyLive
+    Set-TextFileContent $policyPath $policyBefore
+    $twoProfiles = Get-JsonFileContent $copiedBackup
+    $otherCopy = Join-Path (Get-ProfileBackupDirectory $copiedBackup) 'Profile_1_Preferences.bak'
+    Set-TextFileContent $otherCopy $portableBefore
+    $twoProfiles.profileFiles += [pscustomobject]@{ originalPath = $otherFile; backupPath = $otherCopy }
+    Set-JsonFileContent $copiedBackup $twoProfiles
+    $terminal.Answers.Enqueue('replace')
+    $terminal.Answers.Enqueue('')
+    $output = & $scriptPath @undo -Apply *>&1 | Out-String -Width 4096
+    if ($terminal.Prompts.Count -ne 2 -or -not $terminal.Prompts[0].Contains($portableFile) -or -not $terminal.Prompts[1].Contains($otherFile) -or
+        (Get-Utf8FileContent $portableFile) -cne $portableBefore -or (Get-Utf8FileContent $otherFile) -cne $otherLive -or
+        (Get-JsonFileContent $policyPath).PSObject.Properties['BraveRewardsDisabled'] -or @(Get-RecoveryCopies).Count -ne 2 -or
+        -not $output.Contains("Kept current settings in '$otherFile'") -or -not $output.Contains('Skipped 1 of 2 profile files.')) {
+        throw 'Interactive Undo did not honor and report the two independent choices.'
+    }
+    Set-JsonFileContent $copiedBackup $portableJson
+}
 
 # Missing or malformed files still fail validation before any policy is restored, even with the override.
 Set-TextFileContent $policyPath $policyBefore

@@ -63,6 +63,40 @@ function Set-JsonPathValue {
     return $true
 }
 
+function Test-LegacyProfileUndoInteractive {
+    if ($env:CI -or $Host.Name -ne 'ConsoleHost' -or -not [Environment]::UserInteractive) { return $false }
+    # -NonInteractive (also -NonI) can be used in a real terminal.
+    if ([Environment]::GetCommandLineArgs() -match '^[-/]noni') { return $false }
+    return -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
+}
+
+function Confirm-LegacyProfileReplacement {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $prompt = @"
+Undo for '$Path' from an older backup.
+Keep current settings, or replace this entire Preferences file with its saved copy?
+Replacing overwrites later edits. Undo will save a recovery copy first.
+[K] Keep (default)  [R] Replace
+"@
+    while ($true) {
+        try {
+            $answer = Read-Host -Prompt $prompt -ErrorAction Stop
+        }
+        catch [System.Management.Automation.PipelineStoppedException] { throw }
+        catch {
+            Write-Warning "Could not read the Undo choice for '$Path'. Keeping current settings. $($_.Exception.Message)"
+            return $false
+        }
+        if ([string]::IsNullOrWhiteSpace($answer)) { return $false }
+        switch ($answer.Trim()) {
+            { $_ -in @('k', 'keep') } { return $false }
+            { $_ -in @('r', 'replace') } { return $true }
+            default { Write-Host 'Enter K to keep current settings or R to replace them.' }
+        }
+    }
+}
+
 function Get-ProfileRestorePlan {
     param($ProfileFile, [string]$Source, $Manifest)
 
@@ -84,7 +118,7 @@ function Get-ProfileRestorePlan {
         if ($legacy) {
             # A later edit to an unselected feature can also match its debloat value.
             $content = if (-not [string]::Equals($originalText, $currentText, [StringComparison]::Ordinal)) { $originalText }
-            return [pscustomobject]@{ Path = $target; Before = $currentText; Content = $content; Legacy = $true }
+            return [pscustomobject]@{ Path = $target; Before = $currentText; Content = $content; Legacy = $true; Replace = $false }
         }
         if ($null -ne $currentText -and (Test-JsonDatesMayChange) -and ((Test-JsonValueContainsDate $original) -or (Test-JsonValueContainsDate $current))) {
             throw 'Use PowerShell 7.5 or newer to preserve date strings.'
