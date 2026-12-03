@@ -410,6 +410,10 @@ try {
         }
     }
 
+    $reportRows = $null
+    if ($reportRequested) {
+        $reportRows = New-Object System.Collections.Generic.List[object]
+    }
     $runProfileCleanup = $profilePatches.Count -gt 0
     if ($runProfileCleanup -and $applyChanges -and $NoBackup) {
         throw 'Profile preference cleanup requires backups. Remove -NoBackup, or omit -IncludeProfilePreferences and apply policy-only changes.'
@@ -418,9 +422,9 @@ try {
         try { Assert-UnixProfileWriteRoot -Root $ProfileRoot }
         catch {
             # A skipped or unchanged profile needs no write access.
-            if (Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -Patches $profilePatches -CheckForChanges 3>$null 6>$null) { throw }
+            if (Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -Patches $profilePatches -CheckForChanges -ReportRows $reportRows 6>$null) { throw }
             $runProfileCleanup = $false
-            Write-Step 'No eligible profile changes were found. Profile cleanup was skipped.'
+            Write-Step 'Profile preference cleanup was skipped.'
         }
     }
     elseif ($IncludeProfilePreferences -and $profilePatches.Count -eq 0) {
@@ -482,7 +486,6 @@ try {
         $currentPolicyValues = Get-PolicyValueMap -Target $policyTarget -PolicyNames $policyNames.ToArray()
     }
 
-    $reportRows = New-Object System.Collections.Generic.List[object]
     $removalCurrentValues = $null
     $removalNames = @(@($obsoletePolicyNames) + @($rejectedPolicyNames) + @($dnsPresentRemovals))
     if ($reportRequested -and $removalNames.Count -gt 0 -and $policyTarget.Kind -ne 'MobileMDM') {
@@ -566,11 +569,7 @@ try {
 
     $updatedProfileFiles = New-Object System.Collections.Generic.List[string]
     if ($runProfileCleanup) {
-        $profileReportRows = $null
-        if ($reportRequested) {
-            $profileReportRows = $reportRows
-        }
-        Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -BackupPath $backupPath -Patches $profilePatches -DoApply:$applyChanges -ReportRows $profileReportRows -UpdatedFiles $updatedProfileFiles
+        Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -BackupPath $backupPath -Patches $profilePatches -DoApply:$applyChanges -ReportRows $reportRows -UpdatedFiles $updatedProfileFiles
     }
 
     $obsoletePlanSummary = -join @($removalGroups | Where-Object { $_.Names.Count -gt 0 } | ForEach-Object { ", $($_.Names.Count) $($_.Noun) to remove" })
@@ -621,6 +620,12 @@ try {
                 elseif (-not $applyChanges -and $NoBackup) {
                     $undoText = 'Nothing to undo. With -NoBackup, the matching -Apply run writes no backup, so it will have no undo command.'
                 }
+                $profileSkipped = @($reportRows | Where-Object { $_.Kind -like 'Profile*' -and $_.Status -eq 'Skipped' }).Count -gt 0
+                $profileSummary = if (-not $IncludeProfilePreferences) { 'Not included' }
+                    elseif ($profileSkipped -and -not $runProfileCleanup) { "Skipped ($ProfileRoot)" }
+                    elseif ($profileSkipped) { "Included ($ProfileRoot), some cleanup skipped" }
+                    elseif (-not $runProfileCleanup) { 'No eligible changes' }
+                    else { "Included ($ProfileRoot)" }
                 $reportDetails = [ordered]@{
                     'Preset' = if ($onlyFeatureMode) { '(none - OnlyFeature mode)' } else { $Preset }
                     'Platform' = $platformName
@@ -630,7 +635,7 @@ try {
                     'Shield baseline' = if ($shieldsSkipped) { 'Skipped. Requires a configuration profile.' } elseif ($LockShields) { 'Locked on by policy' } else { 'Not locked' }
                     'DNS over HTTPS' = if ($null -ne $dnsPlan) { $dnsPlan.Summary } else { 'Not managed' }
                     'Features' = if ($customFeatureRequested) { $selectedFeatureIds -join ', ' } else { 'Preset default' }
-                    'Profile preferences' = if (-not $IncludeProfilePreferences) { 'Not included' } elseif (-not $runProfileCleanup) { 'No eligible changes' } elseif (@($reportRows | Where-Object { $_.Kind -eq 'ProfileSkipped' }).Count -gt 0) { "Included ($ProfileRoot), some cleanup skipped" } else { "Included ($ProfileRoot)" }
+                    'Profile preferences' = $profileSummary
                     'Backup' = if ($null -ne $backupPath) { $backupPath } elseif ($nothingToDo) { 'None (nothing to change)' } elseif ($NoBackup) { 'None (-NoBackup)' } else { 'Written on -Apply' }
                 }
                 $report = [pscustomobject]@{

@@ -204,8 +204,7 @@ function Invoke-ProfilePreferenceCleanup {
     }
 
     if (Test-BraveUsingProfileRoot -Root $Root) {
-        if ($CheckForChanges) { return }
-        if ($DoApply) {
+        if ($DoApply -or $CheckForChanges) {
             Write-Warning 'Brave is running, so profile preference cleanup was skipped. Close Brave, then rerun with -IncludeProfilePreferences -Apply.'
             & $addSkippedRow 'Profile preferences' $Root 'Brave was running; close it and rerun.'
             return

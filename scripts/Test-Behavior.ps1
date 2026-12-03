@@ -305,7 +305,14 @@ try {
         if (([IO.File]::ReadAllText($policy) | ConvertFrom-Json).BraveRewardsDisabled -ne $true) { throw 'An already-matching preference blocked the policy write.' }
         [IO.File]::WriteAllText($preferences, '{"brave":{"rewards":{"enabled":true}}}')
         $state.BraveRunning = $true
-        & $scriptPath @run -OnlyFeature Rewards -Apply *> $null
+        foreach ($apply in @($false, $true)) {
+            $reportPath = Join-Path $tempRoot "running-profile-preflight-$apply.html"
+            $output = & $scriptPath @run -OnlyFeature Rewards -Apply:$apply -ReportPath $reportPath -NoOpenReport *>&1 | Out-String -Width 4096
+            Assert-TextContains -Text $output -Expected 'Brave is running, so profile preference cleanup was skipped. Close Brave' -Context 'running profile preflight warning'
+            $report = [IO.File]::ReadAllText($reportPath)
+            Assert-TextContains -Text $report -Expected 'Brave was running; close it and rerun.' -Context 'running profile preflight report reason'
+            Assert-TextContains -Text $report -Expected 'Profile preferences: Skipped (' -Context 'running profile preflight report summary'
+        }
         if (([IO.File]::ReadAllText($preferences) | ConvertFrom-Json).brave.rewards.enabled -ne $true) { throw 'A running profile was changed.' }
 
         $state.BraveRunning = $false
