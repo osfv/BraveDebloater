@@ -155,6 +155,16 @@ function Get-BraveProfilePreferenceFiles {
     return $files.ToArray()
 }
 
+function Get-SelectedProfilePreferencePatches {
+    param($Manifest, [string[]]$SelectedFeatureIds, [switch]$UseFeatureFilter)
+
+    foreach ($patch in $Manifest.profilePreferencePatches) {
+        if (-not $UseFeatureFilter -or [string]::IsNullOrWhiteSpace([string]$patch.feature) -or $SelectedFeatureIds -contains $patch.feature) {
+            $patch
+        }
+    }
+}
+
 function Invoke-ProfilePreferenceCleanup {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -165,9 +175,12 @@ function Invoke-ProfilePreferenceCleanup {
         [switch]$UseFeatureFilter,
         [switch]$DoApply,
         [System.Collections.Generic.List[object]]$ReportRows,
-        [System.Collections.Generic.List[string]]$UpdatedFiles
+        [System.Collections.Generic.List[string]]$UpdatedFiles,
+        [object[]]$Patches = @(Get-SelectedProfilePreferencePatches $Manifest $SelectedFeatureIds -UseFeatureFilter:$UseFeatureFilter),
+        [switch]$CheckForChanges
     )
 
+    if ($Patches.Count -eq 0) { return }
     # Skips must reach the report too, or a standalone report would hide that cleanup did not run.
     $addSkippedRow = {
         param($Label, $Name, $Reason)
@@ -191,6 +204,7 @@ function Invoke-ProfilePreferenceCleanup {
     }
 
     if (Test-BraveUsingProfileRoot -Root $Root) {
+        if ($CheckForChanges) { return }
         if ($DoApply) {
             Write-Warning 'Brave is running, so profile preference cleanup was skipped. Close Brave, then rerun with -IncludeProfilePreferences -Apply.'
             & $addSkippedRow 'Profile preferences' $Root 'Brave was running; close it and rerun.'
@@ -200,14 +214,6 @@ function Invoke-ProfilePreferenceCleanup {
     }
 
     $profileBackups = New-Object System.Collections.Generic.List[object]
-    $patches = @($Manifest.profilePreferencePatches)
-    if ($UseFeatureFilter) {
-        $patches = @($patches | Where-Object {
-                $featureId = [string]$_.feature
-                [string]::IsNullOrWhiteSpace($featureId) -or ($SelectedFeatureIds -contains $featureId)
-            })
-    }
-
     $datesMayChange = Test-JsonDatesMayChange
 
     foreach ($file in $files) {
@@ -286,6 +292,7 @@ function Invoke-ProfilePreferenceCleanup {
                 continue
             }
 
+            if ($CheckForChanges) { return $true }
             if (-not $DoApply) {
                 if ($current.exists) {
                     Write-DryRun "Would set $path in $file from '$($current.value)' to '$($patch.value)'."

@@ -217,6 +217,34 @@ function Assert-BackupProfileFile {
     }
 }
 
+function Set-BackupProfilePathsFromAlias {
+    param($Backup, [string]$ProfileRoot)
+
+    if (-not $Backup.PSObject.Properties['profileRoot'] -or -not $Backup.PSObject.Properties['profileFiles'] -or
+        -not $Backup.profileFiles -or -not [IO.Path]::IsPathRooted([string]$Backup.profileRoot)) { return }
+
+    $recorded = Get-FullFileSystemPath $Backup.profileRoot
+    $selected = Get-FullFileSystemPath $ProfileRoot
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $comparison = Get-FileSystemPathComparison
+    if ([string]::Equals($recorded.TrimEnd($separator), $selected.TrimEnd($separator), $comparison)) { return }
+    if (-not [IO.Directory]::Exists($recorded) -or -not [IO.Directory]::Exists($selected)) { return }
+    $resolved = Resolve-FileSystemLinkPath $recorded
+    if (-not [string]::Equals($resolved.TrimEnd($separator), $selected.TrimEnd($separator), $comparison)) { return }
+
+    # Pin only the suffix below the recorded root. The usual backup checks then reject links beneath the real root.
+    $prefix = $recorded.TrimEnd($separator) + $separator
+    foreach ($file in $Backup.profileFiles) {
+        $target = [string](Get-RequiredPropertyValue $file 'originalPath' 'Backup profile file')
+        $absolute = Get-FullFileSystemPath $target
+        if (-not [IO.Path]::IsPathRooted($target) -or ($target.Split([char[]]@($separator, [IO.Path]::AltDirectorySeparatorChar)) -contains '..') -or
+            -not $absolute.StartsWith($prefix, $comparison)) {
+            throw "Backup profile target is outside the recorded profile root: $target"
+        }
+        $file.originalPath = [IO.Path]::Combine($selected, $absolute.Substring($prefix.Length))
+    }
+}
+
 function Assert-BackupObject {
     param(
         [Parameter(Mandatory = $true)]$Backup,
@@ -561,7 +589,7 @@ function New-Backup {
         platform = $Target.Platform
         policyKind = $Target.Kind
         registryPath = $Target.Path
-        profileRoot = $ProfileRoot
+        profileRoot = if ($ProfileRoot) { Get-FullFileSystemPath $ProfileRoot } else { $ProfileRoot }
         policies = @(Get-PolicySnapshot -Target $Target -PolicyNames $PolicyNames)
         profileFiles = @()
     }
@@ -599,6 +627,7 @@ function Restore-RegistryBackup {
         [string]$BackupPath,
         [Parameter(Mandatory = $true)]$Manifest,
         [string]$ProfileRoot,
+        [switch]$ExplicitProfileRoot,
         [string]$AllowedPolicyPath,
         [string]$AllowedUserPolicyPath,
         [switch]$DoApply,
@@ -633,6 +662,7 @@ function Restore-RegistryBackup {
             throw "Backup contains untrusted registry path '$($backup.registryPath)'. It does not match the selected policy path '$AllowedPolicyPath'."
         }
     }
+    if ($ExplicitProfileRoot) { Set-BackupProfilePathsFromAlias -Backup $backup -ProfileRoot $ProfileRoot }
     Assert-BackupObject -Backup $backup -Manifest $Manifest -BackupPath $BackupPath -ProfileRoot $ProfileRoot -AllowedPolicyPath $AllowedPolicyPath -AllowedUserPolicyPath $AllowedUserPolicyPath -DoApply:$DoApply
     $policyTarget = [pscustomobject]@{
         Platform = if ($backup.PSObject.Properties['platform']) { [string]$backup.platform } else { 'Windows' }

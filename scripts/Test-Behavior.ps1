@@ -281,6 +281,43 @@ try {
     Assert-TextDoesNotContain -Text $onlyPatchOutput -Unexpected 'brave.new_tab_page.show_branded_background_image' -Context '-OnlyFeature profile patch output'
     Assert-TextDoesNotContain -Text $onlyPatchOutput -Unexpected 'brave.wallet.show_wallet_icon_on_toolbar' -Context '-OnlyFeature profile patch output'
 
+    & {
+        $profileRoot = Join-Path $tempRoot 'profile-write-eligibility'
+        $profile = New-Item -ItemType Directory -Path (Join-Path $profileRoot 'Default') -Force
+        $preferences = Join-Path $profile.FullName 'Preferences'
+        [IO.File]::WriteAllText($preferences, '{"brave":{"rewards":{"enabled":false}}}')
+        $policy = Join-Path $tempRoot 'profile-write-eligibility.json'
+        $run = @{ Platform = 'Linux'; PolicyPath = $policy; ProfileRoot = $profileRoot; IncludeProfilePreferences = $true; BackupDirectory = (Join-Path $tempRoot 'eligible-backups') }
+        $state = @{ RootChecks = 0; BraveRunning = $false }
+        function Deny-TestProfileWrite { $state.RootChecks++; throw 'Profile root refused.' }
+        function Test-ProfileInUse { return $state.BraveRunning }
+        Set-Alias -Name Assert-UnixProfileWriteRoot -Value Deny-TestProfileWrite
+        Set-Alias -Name Test-BraveUsingProfileRoot -Value Test-ProfileInUse
+
+        foreach ($apply in @($false, $true)) {
+            & $scriptPath @run -OnlyFeature SearchSuggestions -Apply:$apply *> $null
+            if ($state.RootChecks -ne 0 -or (Test-Path -LiteralPath $policy) -ne $apply) { throw 'A policy-only feature consulted the profile root or wrote during preview.' }
+        }
+        $values = [IO.File]::ReadAllText($policy) | ConvertFrom-Json
+        if ($values.SearchSuggestEnabled -ne $false) { throw 'The policy-only feature was not applied.' }
+
+        & $scriptPath @run -OnlyFeature Rewards -Apply *> $null
+        if (([IO.File]::ReadAllText($policy) | ConvertFrom-Json).BraveRewardsDisabled -ne $true) { throw 'An already-matching preference blocked the policy write.' }
+        [IO.File]::WriteAllText($preferences, '{"brave":{"rewards":{"enabled":true}}}')
+        $state.BraveRunning = $true
+        & $scriptPath @run -OnlyFeature Rewards -Apply *> $null
+        if (([IO.File]::ReadAllText($preferences) | ConvertFrom-Json).brave.rewards.enabled -ne $true) { throw 'A running profile was changed.' }
+
+        $state.BraveRunning = $false
+        $run.PolicyPath = Join-Path $tempRoot 'refused-preset-policy.json'
+        foreach ($apply in @($false, $true)) {
+            $failure = ''
+            try { & $scriptPath @run -Preset Core -Apply:$apply *> $null }
+            catch { $failure = $_.Exception.Message }
+            if ($failure -cne 'Profile root refused.' -or (Test-Path -LiteralPath $run.PolicyPath)) { throw 'An eligible preset bypassed profile containment.' }
+        }
+    }
+
     $onlyDryRunOutput = (& $scriptPath -OnlyFeature Rewards *>&1 | Out-String -Width 4096)
     Assert-TextContains -Text $onlyDryRunOutput -Expected 'Preset: (none - OnlyFeature mode)' -Context '-OnlyFeature dry-run output'
     Assert-TextContains -Text $onlyDryRunOutput -Expected 'Custom features: Rewards' -Context '-OnlyFeature dry-run output'

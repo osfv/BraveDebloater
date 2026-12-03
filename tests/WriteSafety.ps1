@@ -313,6 +313,58 @@ try {
 }
 finally { [IO.Directory]::Delete($profileAlias) }
 
+# Undo a backup recorded through a profile-root alias using its explicitly selected real directory.
+$realRoot = Resolve-FileSystemLinkPath $portableRoot
+$oldRoot = Join-Path $TempRoot 'PreviousProfileRoot'
+New-Item -ItemType $linkType -Path $oldRoot -Target $realRoot -ErrorAction Stop | Out-Null
+try {
+    Push-Location -LiteralPath $TempRoot
+    try { $rootBackup = New-Backup -Directory $copiedDir -ScopeName LocalMachine -Target $target -PolicyNames @() -ProfileRoot './PreviousProfileRoot' -Manifest $manifest }
+    finally { Pop-Location }
+    $record = (Get-JsonFileContent $portableBackup).profileFiles[0]
+    $savedPath = Resolve-ProfileBackupCopy $record $portableBackup
+    $record.originalPath = Join-Path $oldRoot 'Default/Preferences'
+    Copy-FileLiteral $savedPath (Join-Path (Get-ProfileBackupDirectory $rootBackup) $record.backupPath)
+    Update-BackupProfileFiles -BackupPath $rootBackup -ProfileFiles @($record)
+    $aliasData = Get-JsonFileContent $rootBackup
+    if ($aliasData.profileRoot -cne $oldRoot) { throw 'The backup did not record its absolute profile root.' }
+    $aliasData.policies = @([pscustomobject]@{ name = 'BraveRewardsDisabled'; existed = $false })
+    Set-JsonFileContent $rootBackup $aliasData
+    Set-TextFileContent $portableFile $appliedText
+    Set-TextFileContent $policyPath $policyBefore
+    $restore = @{ UndoFromBackup = $rootBackup; ProfileRoot = $realRoot; PolicyPath = $policyPath }
+
+    $invalidLink = Join-Path $realRoot 'LinkBelowRoot'
+    New-Item -ItemType $linkType -Path $invalidLink -Target (Split-Path -Parent $portableFile) -ErrorAction Stop | Out-Null
+    try {
+        foreach ($invalid in @((Join-Path $oldRoot 'LinkBelowRoot/Preferences'), (Join-Path $TempRoot 'Sibling/Preferences'), (Join-Path $oldRoot '../Sibling/Preferences'))) {
+            $aliasData.profileFiles[0].originalPath = $invalid
+            Set-JsonFileContent $rootBackup $aliasData
+            $failure = Get-OutputGuardMessage ($restore + @{ Apply = $true })
+            if ($failure -notlike 'Backup profile target is outside*' -or (Get-Utf8FileContent $policyPath) -cne $policyBefore) {
+                throw "A rebased restore accepted an invalid profile path: $invalid $failure"
+            }
+        }
+    }
+    finally { [IO.Directory]::Delete($invalidLink) }
+    $aliasData.profileFiles[0].originalPath = $record.originalPath
+    Set-JsonFileContent $rootBackup $aliasData
+    $preview = & $scriptPath @restore *>&1 | Out-String -Width 4096
+    if (-not $preview.Contains("Would restore changed preferences in $(Join-Path $realRoot 'Default/Preferences')")) { throw 'Alias restore preview did not use the real destination.' }
+    & $scriptPath @restore -Apply *> $null
+    if ((Get-Utf8FileContent $portableFile) -cne $portableBefore -or (Get-JsonFileContent $policyPath).PSObject.Properties['BraveRewardsDisabled']) {
+        throw 'Restore through the explicitly confirmed real profile root failed.'
+    }
+    [IO.Directory]::Delete($oldRoot)
+    New-Item -ItemType $linkType -Path $oldRoot -Target $copiedDir -ErrorAction Stop | Out-Null
+    Set-TextFileContent $policyPath $policyBefore
+    $failure = Get-OutputGuardMessage ($restore + @{ Apply = $true })
+    if ($failure -notlike 'Backup profile target is outside*' -or (Get-Utf8FileContent $policyPath) -cne $policyBefore) {
+        throw 'A profile root alias that changed destination was accepted.'
+    }
+}
+finally { [IO.Directory]::Delete($oldRoot) }
+
 $aliasBackup = Join-Path $copiedDir 'BraveDebloater-linked.json'
 $aliasDirectory = Get-ProfileBackupDirectory $aliasBackup
 $relativeRecord = (Get-JsonFileContent $portableBackup).profileFiles[0]

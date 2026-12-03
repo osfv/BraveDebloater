@@ -29,6 +29,7 @@ const timedOut = once(deadline, 'abort').then(() => {
 });
 let browserSocket;
 let socket;
+let policies;
 try {
   let endpoint;
   for await (const line of lines) {
@@ -38,7 +39,10 @@ try {
       break;
     }
   }
-  if (!endpoint) throw new Error('Brave exited without starting its local debugging endpoint.');
+  if (!endpoint) {
+    deadline.throwIfAborted();
+    throw new Error('Brave exited without starting its local debugging endpoint.');
+  }
   browserSocket = new WebSocket(endpoint);
   await once(browserSocket, 'open', { signal: deadline });
   const response = await fetch(`http://${endpoint.host}/json/new?chrome://policy/`, { method: 'PUT', signal: deadline });
@@ -62,7 +66,7 @@ try {
     const { result, error } = JSON.parse(event.data);
     if (error || result?.exceptionDetails) throw new Error(JSON.stringify(error ?? result.exceptionDetails));
     if (result?.result?.value) {
-      console.log(JSON.stringify(result.result.value));
+      policies = result.result.value;
       break;
     }
     await delay(100, undefined, { signal: deadline });
@@ -79,5 +83,6 @@ try {
   browser.stderr.destroy();
   browserSocket?.close();
   await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  deadline.throwIfAborted();
 }
+deadline.throwIfAborted();
+console.log(JSON.stringify(policies));

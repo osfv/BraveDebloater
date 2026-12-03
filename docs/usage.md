@@ -195,7 +195,7 @@ Restore validates the backup before it writes. Registry restores are limited to 
 
 Keep the backup JSON and its `profile-files/` tree together. You can move the whole backup folder. Undo restores individual preferences whose values still match what that run set. Later changes, including edits to those preferences, stay in the profile. If you delete a profile afterward, undo skips it and continues with the remaining profiles and policies. Undo rejects linked files or directories below the selected profile or backup root.
 
-When running profile cleanup or undo with `sudo`, pass the real profile directory if your usual path contains a symlink. The command checks this before changing policies.
+When running profile cleanup or undo with `sudo`, pass the real profile directory if your usual path contains a symlink. If an earlier backup recorded that link, pass its real directory with `-ProfileRoot` while the link still points there. Undo checks the recorded root and its files before changing policies.
 
 Older backups lack a list of changed preferences. Undo restores their policies and skips any `Preferences` file that differs from its saved copy. To recover whole files from an older backup, preview the same undo command with `-RestoreLegacyProfileFiles`. Review the paths, close Brave, then add `-Apply`. This replaces each listed file with its saved copy and discards later edits to that file.
 
