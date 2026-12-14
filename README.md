@@ -15,6 +15,21 @@
 <p align="center">
   <a href="<a href="https://trendshift.io/repositories/42996?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-42996" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/42996/daily?language=PowerShell" alt="osfv%2FBraveDebloater | Trendshift" width="250" height="55"/></a>"
 
+<p align="center">
+  <a href="<a href="https://peerpush.com/p/bravedebloater"
+  target="_blank"
+  rel="noopener"
+>
+  <img
+    src="https://peerpush.com/p/bravedebloater/badge.png"
+    alt="BraveDebloater on PeerPush"
+    width="230"
+    height="65"
+    loading="lazy"
+    style="width: 230px; height: auto;"
+  />
+</a>
+
 ![Brave](https://img.shields.io/badge/Brave-FB542B?style=flat-square&logo=brave&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-0078D4?style=flat-square&logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-000000?style=flat-square&logo=apple&logoColor=white)
