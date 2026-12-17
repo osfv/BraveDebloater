@@ -207,7 +207,9 @@ Previews show the plan without prompting. Unattended runs keep current profile f
 
 ## Machine-wide mode
 
-On Windows and macOS, current-user policy is the default and does not require administrator rights.
+Windows and macOS default to current-user policy. On Windows, the account needs permission to write to `HKCU\Software\Policies\BraveSoftware\Brave` or create the missing keys. Some accounts can read `HKCU\Software\Policies` but cannot create keys there. A preview checks access without writing. If Windows denies access, Apply stops before creating a backup.
+
+If you see this warning, run `whoami /user` in the affected account and stay signed in. Give the SID to an administrator and use the [target-user commands](#platform-support) below. Running PowerShell under a different administrator account without `-UserSid` targets that administrator's settings. `-Scope LocalMachine` affects everyone on the machine.
 
 Previewing machine-wide policy works from a normal session and prints a note when the matching `-Apply` run will need elevation. To apply machine-wide policy on Windows, run PowerShell as administrator:
 
