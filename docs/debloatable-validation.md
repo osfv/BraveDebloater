@@ -11,8 +11,8 @@ Official sources used for this pass:
 
 Downloaded template evidence:
 
-- Template version: `160.1.103.35`
-- Archive `VERSION` entry timestamp: December 14, 2026
+- Template version: `160.1.103.49`
+- Archive `VERSION` entry timestamp: December 17, 2026
 - Checked files: `VERSION`, `windows/admx/brave.admx`, and `windows/admx/en-US/brave.adml`
 
 Targeted Reddit, Brave Community, and GitHub searches did not produce a newer or more authoritative debloatable-policy source than Brave's Help Center and template zip.
