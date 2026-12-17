@@ -1,11 +1,11 @@
 {
-    "version": "0.11.0",
+    "version": "0.11.1",
     "description": "Removes Brave Browser extras with Brave and Chromium enterprise policies. Dry-run by default; nothing changes without -Apply.",
     "homepage": "https://github.com/osfv/BraveDebloater",
     "license": "MIT",
-    "url": "https://github.com/osfv/BraveDebloater/releases/download/v0.11.0/BraveDebloater-v0.11.0.zip",
-    "hash": "dd34da71aabce6a33969518e56d7d7e493afe2518200c4c4af37707e055f6abb",
-    "extract_dir": "BraveDebloater-v0.11.0",
+    "url": "https://github.com/osfv/BraveDebloater/releases/download/v0.11.1/BraveDebloater-v0.11.1.zip",
+    "hash": "242a38a6ee2ab2ebf7060b1fb0bd67157ed03b4836852b45a0d2e067271437f8",
+    "extract_dir": "BraveDebloater-v0.11.1",
     "bin": [
         [
             "Invoke-BraveDebloat.ps1",
