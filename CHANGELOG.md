@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Windows previews warn when the current account cannot write Brave policies. Apply stops before backup on access denial and explains how an administrator can target the same account with `-UserSid`.
 - Backup retention now rejects blank, negative and fractional counts. Omit a retention option to leave it off. Use `0` only if you intend to remove all eligible backups. PowerShell callers that inspect parameter types now see `Object` for both counts so the script can validate them before conversion.
 - Blank Undo, export and target arguments no longer fall back to a normal run or a default write destination. Undo checks the selected account and policy file against the backup before writing.
 - Policy and report outputs now reject Brave profile `Preferences` paths. Cleanup preserves differently capitalized preference keys, and Undo preserves later edits that change Unicode normalization.

@@ -184,6 +184,37 @@ function Get-RegistryBasePath {
     return (Get-RegistryPolicyPath -ScopeName $ScopeName -UserSid $UserSid)
 }
 
+function Get-CurrentUserPolicyWriteHint {
+    param([Parameter(Mandatory = $true)]$Target)
+
+    if ($Target.Kind -ne 'Registry' -or $Target.Path -ne (Get-RegistryPolicyPath -ScopeName CurrentUser) -or
+        (Resolve-PlatformName -Name Auto) -ne 'Windows') { return '' }
+
+    # Request a handle without creating a key or writing a test value. If the Brave key
+    # is missing, Windows checks creation rights on the nearest existing parent.
+    $path = $Target.Path.Substring('Registry::HKEY_CURRENT_USER\'.Length)
+    $right = [System.Security.AccessControl.RegistryRights]::SetValue
+    $hive = $null
+    try {
+        $hive = Get-Item -LiteralPath 'Registry::HKEY_CURRENT_USER' -ErrorAction Stop
+        while ($path) {
+            $key = $hive.OpenSubKey($path, [Microsoft.Win32.RegistryKeyPermissionCheck]::Default, $right)
+            if ($null -ne $key) {
+                $key.Dispose()
+                return ''
+            }
+            $right = [System.Security.AccessControl.RegistryRights]::CreateSubKey
+            $path = [IO.Path]::GetDirectoryName($path)
+        }
+    }
+    catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -isnot [System.Security.SecurityException] -and $cause -isnot [System.UnauthorizedAccessException]) { throw }
+        return "Windows denied write access to HKCU\$path. Run whoami /user in the target account. Ask an administrator to rerun the command with -UserSid and that SID while the user stays signed in."
+    }
+    finally { if ($null -ne $hive) { $hive.Dispose() } }
+}
+
 function Get-MacOSPolicyDomain {
     param([ValidateSet('Stable', 'Beta', 'Nightly')][string[]]$Channel = @('Stable', 'Beta', 'Nightly'))
 

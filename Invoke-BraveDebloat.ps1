@@ -472,6 +472,13 @@ try {
     $nothingToDo = $skippedPolicies.Count -gt 0 -and $backupPolicyNames.Count -eq 0 -and -not $runProfileCleanup
 
     $backupPath = $null
+    if ($backupPolicyNames.Count -gt 0) {
+        $writeHint = Get-CurrentUserPolicyWriteHint -Target $policyTarget
+        if ($writeHint) {
+            if ($applyChanges) { throw "$writeHint No backup, policy or profile changes were made." }
+            Write-Step "Note: $writeHint"
+        }
+    }
     if ($applyChanges -and -not $nothingToDo) {
         if ($policyTarget.Kind -eq 'JsonFile' -and (Test-Path -LiteralPath $policyTarget.Path)) {
             if ($backupPolicyNames.Count -gt 0) {

@@ -971,6 +971,64 @@ function Test-AutofillRegistryWriter {
 }
 Test-AutofillRegistryWriter
 
+# A standard Windows account may read Software\Policies but cannot create Brave's missing keys.
+if ((Resolve-PlatformName Auto) -eq 'Windows') {
+    & {
+        $probe = [pscustomobject]@{ Existing = 'Software\Policies'; Writable = $false; Calls = (New-Object System.Collections.Generic.List[string]) }
+        $probe | Add-Member ScriptMethod Dispose {}
+        $probe | Add-Member ScriptMethod OpenSubKey {
+            param($Path, $Mode, $Right)
+            $this.Calls.Add("$Right $Path")
+            if ($Path -ne $this.Existing) { return $null }
+            if (-not $this.Writable) { throw [System.Security.SecurityException]::new('Access denied') }
+            return $this
+        }
+        function Get-Item {
+            param($LiteralPath)
+            if ($LiteralPath -eq 'Registry::HKEY_CURRENT_USER') { return $probe }
+            throw "Unexpected registry read: $LiteralPath"
+        }
+        function Test-Path {
+            param($LiteralPath, $PathType = 'Any')
+            if ($LiteralPath -like 'Registry::*') { return $false }
+            Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath -PathType $PathType
+        }
+        function New-Item { throw 'Unexpected key creation.' }
+        function New-ItemProperty { throw 'Unexpected registry write.' }
+        function Remove-ItemProperty { throw 'Unexpected registry removal.' }
+
+        $backupDir = Join-Path $TempRoot 'DeniedRegistry'
+        $options = @{ Platform = 'Windows'; OnlyFeature = 'Rewards'; BackupDirectory = $backupDir }
+        $preview = & $scriptPath @options -Apply -WhatIf *>&1 | Out-String -Width 4096
+        if (-not $preview.Contains('Windows denied write access to HKCU\Software\Policies.') -or
+            -not $preview.Contains('Would set BraveRewardsDisabled') -or -not $preview.Contains('-UserSid')) {
+            throw "A denied preview should explain access and still show the plan. $preview"
+        }
+        if (($probe.Calls -join ',') -cne 'SetValue Software\Policies\BraveSoftware\Brave,CreateSubKey Software\Policies\BraveSoftware,CreateSubKey Software\Policies') {
+            throw "Wrong registry access checks: $($probe.Calls)"
+        }
+        foreach ($noBackup in @($false, $true)) {
+            $message = Get-OutputGuardMessage ($options + @{ Apply = $true; NoBackup = $noBackup })
+            if ($message -notlike 'Windows denied write access*whoami /user*-UserSid*' -or (Test-Path -LiteralPath $backupDir)) {
+                throw "Apply did not stop before backup on access denial. $message"
+            }
+        }
+        $probe.Existing = 'Software\Policies\BraveSoftware\Brave'
+        $message = Get-OutputGuardMessage ($options + @{ Apply = $true })
+        if (-not $message.Contains("HKCU\$($probe.Existing).")) { throw "Missed a read-only Brave key. $message" }
+
+        $probe.Writable = $true
+        $probe.Calls.Clear()
+        $preview = & $scriptPath @options *>&1 | Out-String -Width 4096
+        if ($preview.Contains('Windows denied') -or ($probe.Calls -join ',') -cne "SetValue $($probe.Existing)") {
+            throw 'A writable Brave key should not require access to create sibling keys.'
+        }
+        $probe.Calls.Clear()
+        & $scriptPath -Platform Windows -OnlyFeature NewTabBackgrounds *> $null
+        if ($probe.Calls.Count) { throw 'A profile-only plan checked registry write access.' }
+    }
+}
+
 $autofillRoot = Join-Path $TempRoot 'Autofill'
 New-DirectoryLiteral -Path $autofillRoot
 $autofillPath = Join-Path $autofillRoot 'policy.json'
