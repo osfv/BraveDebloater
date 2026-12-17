@@ -2,13 +2,16 @@
 
 ## Unreleased
 
+## 0.11.1 - 2026-12-17
+
+- **For scripts that manage backups:** `-KeepLatestBackups` and `-PruneBackupsOlderThanDays` now reject blank, negative and fractional counts. Omit an option instead of passing `-1` to leave it off. An explicit `0` can still remove every backup with `-Apply`. Both parameters now bind as `Object` so the script can validate input before PowerShell converts it to a number.
 - Windows previews warn when the current account cannot write Brave policies. Apply stops before backup on access denial and explains how an administrator can target the same account with `-UserSid`.
-- Backup retention now rejects blank, negative and fractional counts. Omit a retention option to leave it off. Use `0` only if you intend to remove all eligible backups. PowerShell callers that inspect parameter types now see `Object` for both counts so the script can validate them before conversion.
-- Blank Undo, export and target arguments no longer fall back to a normal run or a default write destination. Undo checks the selected account and policy file against the backup before writing.
+- Blank `-UndoFromBackup` and `-ExportPolicyPath` arguments now stop the run instead of applying a preset. Undo checks the selected account and policy file against the backup before writing.
 - Policy and report outputs now reject Brave profile `Preferences` paths. Cleanup preserves differently capitalized preference keys, and Undo preserves later edits that change Unicode normalization.
 - Linux policy writes reject malformed JSON roots and conflicting key capitalization. Policy checks distinguish numbers from strings, and macOS backups preserve whitespace in plist strings.
 - The installer rejects archives that could replace the backups folder. On Windows it unblocks only scripts from the release.
 - Feature lists now accept quoted space-separated names. The site corrects Linux, macOS and Undo instructions and clears stale copy feedback when the command changes.
+- Validated the manifest against Brave policy template `160.1.103.49`.
 
 ## 0.11.0 - 2026-12-03
 
