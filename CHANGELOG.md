@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Backup retention now rejects blank, negative and fractional counts. Omit a retention option to leave it off. Use `0` only if you intend to remove all eligible backups. PowerShell callers that inspect parameter types now see `Object` for both counts so the script can validate them before conversion.
+- Blank Undo, export and target arguments no longer fall back to a normal run or a default write destination. Undo checks the selected account and policy file against the backup before writing.
+- Policy and report outputs now reject Brave profile `Preferences` paths. Cleanup preserves differently capitalized preference keys, and Undo preserves later edits that change Unicode normalization.
+- Linux policy writes reject malformed JSON roots and conflicting key capitalization. Policy checks distinguish numbers from strings, and macOS backups preserve whitespace in plist strings.
+- The installer rejects archives that could replace the backups folder. On Windows it unblocks only scripts from the release.
+- Feature lists now accept quoted space-separated names. The site corrects Linux, macOS and Undo instructions and clears stale copy feedback when the command changes.
+
 ## 0.11.0 - 2026-12-03
 
 - Undo now asks whether to keep or replace each differing profile when you restore a v0.9.4 or older backup in a terminal. Press Enter to keep your current settings. Before replacement, Undo saves a recovery copy and prints its path. The completion message reports skipped files. Scripts using `-RestoreLegacyProfileFiles` now need a writable backup folder to replace a file.

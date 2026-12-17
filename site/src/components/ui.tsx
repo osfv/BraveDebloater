@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Check, Copy } from "@phosphor-icons/react";
 
@@ -39,7 +39,7 @@ export function SectionHeading({ title, children }: { title: string; children?: 
   );
 }
 
-type CopyState = "idle" | "copied" | "failed";
+type CopyResult = { text: string; state: "copied" | "failed" };
 
 export function CopyButton({
   text,
@@ -54,20 +54,22 @@ export function CopyButton({
   variant?: "quiet" | "solid";
   className?: string;
 }) {
-  const [state, setState] = useState<CopyState>("idle");
-  const timer = useRef<number | undefined>(undefined);
+  const [result, setResult] = useState<CopyResult | null>(null);
+  const state = result?.text === text ? result.state : "idle";
 
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  useEffect(() => {
+    if (!result) return;
+    const timer = window.setTimeout(() => setResult(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [result]);
 
   async function copy() {
     try {
       await navigator.clipboard.writeText(text);
-      setState("copied");
+      setResult({ text, state: "copied" });
     } catch {
-      setState("failed");
+      setResult({ text, state: "failed" });
     }
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setState("idle"), 2000);
   }
 
   return (

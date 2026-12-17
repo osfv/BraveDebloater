@@ -13,10 +13,11 @@
 </p>
 
 <p align="center">
-  <a href="<a href="https://trendshift.io/repositories/42996?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-42996" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/42996/daily?language=PowerShell" alt="osfv%2FBraveDebloater | Trendshift" width="250" height="55"/></a>"
+  <a href="https://trendshift.io/repositories/42996?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-42996" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/42996/daily?language=PowerShell" alt="osfv/BraveDebloater | Trendshift" width="250" height="55"/></a>
+</p>
 
 <p align="center">
-  <a href="<a href="https://peerpush.com/p/bravedebloater"
+  <a href="https://peerpush.com/p/bravedebloater"
   target="_blank"
   rel="noopener"
 >
@@ -29,6 +30,7 @@
     style="width: 230px; height: auto;"
   />
 </a>
+</p>
 
 ![Brave](https://img.shields.io/badge/Brave-FB542B?style=flat-square&logo=brave&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-0078D4?style=flat-square&logo=windows&logoColor=white)

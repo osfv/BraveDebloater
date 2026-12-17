@@ -4,7 +4,7 @@ import { formatValue, type SafetyManifest } from "./safety";
 
 export const manifest = raw as unknown as ManifestShape & SafetyManifest;
 
-export const SCRIPT = ".\\Invoke-BraveDebloat.ps1";
+export const SCRIPT = "./Invoke-BraveDebloat.ps1";
 
 export const features: Feature[] = manifest.features.filter((f) => f.policies.length > 0);
 

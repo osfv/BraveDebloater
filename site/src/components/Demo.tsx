@@ -18,7 +18,7 @@ const CHAPTERS = [
   { at: 0, title: "Preview", code: "Invoke-BraveDebloat.ps1", note: "The default run prints the plan and writes nothing." },
   { at: 5.2, title: "Apply", code: "-Apply", note: "The tool saves a backup, then sets the policies." },
   { at: 12.05, title: "Check", code: "brave://policy", note: "After a restart, Brave lists each value." },
-  { at: 20.4, title: "Undo", code: "-UndoFromBackup Latest", note: "One command restores the latest backup." },
+  { at: 20.4, title: "Undo", code: "-UndoFromBackup Latest -Apply", note: "Restore the latest backup." },
   { at: 28.74, title: "Report", code: "-ReportPath", note: "The run saves its plan as one HTML file." },
 ];
 
