@@ -1680,13 +1680,17 @@ try {
     New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     function New-FakeReleaseArchive {
-        param([string]$Version, [string]$Folder)
+        param([string]$Version, [string]$Folder, [switch]$IncludeBackups)
         $treeRoot = Join-Path $Folder "tree-$Version"
         $tree = Join-Path $treeRoot "BraveDebloater-v$Version"
         New-Item -ItemType Directory -Path (Join-Path $tree 'src') -Force | Out-Null
         Set-Content -LiteralPath (Join-Path $tree 'Invoke-BraveDebloat.ps1') -Value "`$ToolVersion = '$Version'" -Encoding UTF8
         Set-Content -LiteralPath (Join-Path $tree "src/Release-$Version.ps1") -Value '# release file' -Encoding UTF8
         Set-Content -LiteralPath (Join-Path $tree 'LICENSE') -Value 'MIT' -Encoding ASCII
+        if ($IncludeBackups) {
+            New-Item -ItemType Directory -Path (Join-Path $tree 'backups') -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $tree 'backups/archive.json') -Value '{}' -Encoding UTF8
+        }
         $archivePath = Join-Path $Folder "BraveDebloater-v$Version.zip"
         [System.IO.Compression.ZipFile]::CreateFromDirectory($treeRoot, $archivePath)
         $hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -1778,7 +1782,16 @@ try {
     $secondArchiveFolder = Join-Path $installRoot 'second'
     New-Item -ItemType Directory -Path $secondArchiveFolder -Force | Out-Null
     $secondArchive = New-FakeReleaseArchive -Version '9.9.10' -Folder $secondArchiveFolder
-    $upgradeOutput = (& $installScriptPath -ArchivePath $secondArchive -Destination $installDestination *>&1 | Out-String -Width 4096)
+    Set-Content -LiteralPath (Join-Path $installDestination 'backups/custom.ps1') -Value '# private script' -Encoding UTF8
+    $unblockedScripts = New-Object System.Collections.Generic.List[string]
+    $upgradeOutput = & {
+        # Record the files without requiring NTFS alternate data streams on the test volume.
+        function Unblock-File { process { [void]$unblockedScripts.Add($_.Name) } }
+        & $installScriptPath -ArchivePath $secondArchive -Destination $installDestination *>&1 | Out-String -Width 4096
+    }
+    if ($env:OS -eq 'Windows_NT' -and ($unblockedScripts -contains 'custom.ps1' -or $unblockedScripts -notcontains 'Release-9.9.10.ps1')) {
+        throw 'install.ps1 must unblock only the scripts in the verified release.'
+    }
     Assert-TextContains -Text $upgradeOutput -Expected 'Updated BraveDebloater 9.9.9 -> 9.9.10' -Context 'install.ps1 upgrade output'
     Assert-TextContains -Text $upgradeOutput -Expected 'Existing backups were kept.' -Context 'install.ps1 upgrade output'
     foreach ($keptPath in @('backups/keep.json', 'notes.txt', 'src/Release-9.9.10.ps1')) {
@@ -1788,6 +1801,15 @@ try {
     }
     if (Test-Path -LiteralPath (Join-Path $installDestination 'src/Release-9.9.9.ps1')) {
         throw 'install.ps1 upgrade left a stale file inside a replaced folder.'
+    }
+
+    $withBackupsArchive = New-FakeReleaseArchive -Version '9.9.11' -Folder (Join-Path $installRoot 'with-backups') -IncludeBackups
+    $backupConflict = ''
+    try { & $installScriptPath -ArchivePath $withBackupsArchive -Destination $installDestination *> $null }
+    catch { $backupConflict = $_.Exception.Message }
+    if ($backupConflict -notlike '*backups*' -or -not (Test-Path -LiteralPath (Join-Path $installDestination 'backups/keep.json')) -or
+        -not (Test-Path -LiteralPath (Join-Path $installDestination 'src/Release-9.9.10.ps1'))) {
+        throw 'install.ps1 must reject an archive containing backups/ before changing the existing install.'
     }
 
     # A folder that only holds backups/ (tool files deleted, backups kept) is reinstalled into, keeping the backups.
@@ -2019,9 +2041,10 @@ try {
     $blockedProfileDirectory = Join-Path $blockedProfileRoot 'Default'
     New-Item -ItemType Directory -Path $blockedProfileDirectory -Force | Out-Null
     $blockedPreferences = Join-Path $blockedProfileDirectory 'Preferences'
-    $blockedOriginal = '{"brave":{"today":null,"new_tab_page":"x","rewards":null,"brave_ads":7}}'
+    $blockedOriginal = '{"brave":{"today":null,"new_tab_page":"x","rewards":null,"brave_ads":7,"wallet":{"Show_Wallet_Icon_On_Toolbar":true}}}'
     [System.IO.File]::WriteAllText($blockedPreferences, $blockedOriginal, $utf8NoBom)
-    $blockedOutput = (& $scriptPath -Platform Linux -PolicyPath (Join-Path $tempRoot 'blocked-policy.json') -OnlyFeature News,NewTabBackgrounds,Rewards -IncludeProfilePreferences -ProfileRoot $blockedProfileRoot -BackupDirectory (Join-Path $tempRoot 'BlockedBackups') -Apply *>&1 | Out-String -Width 4096)
+    $blockedOutput = (& $scriptPath -Platform Linux -PolicyPath (Join-Path $tempRoot 'blocked-policy.json') -OnlyFeature News,NewTabBackgrounds,Rewards,Wallet -IncludeProfilePreferences -ProfileRoot $blockedProfileRoot -BackupDirectory (Join-Path $tempRoot 'BlockedBackups') -Apply *>&1 | Out-String -Width 4096)
+    Assert-TextContains -Text $blockedOutput -Expected 'a key differs in capitalization' -Context 'case-sensitive profile patch warning'
     Assert-TextContains -Text $blockedOutput -Expected 'because a parent value is not a JSON object' -Context 'blocked profile patch warning'
     Assert-TextContains -Text $blockedOutput -Expected 'Skipping brave.rewards.enabled' -Context 'blocked profile patch warning without createMissing'
     if ([System.IO.File]::ReadAllText($blockedPreferences, $utf8NoBom) -ne $blockedOriginal) {

@@ -267,6 +267,10 @@ function Install-BraveDebloater {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::ExtractToDirectory($ArchivePath, $extractRoot)
         $contentRoot = Get-ArchiveContentRoot -ExtractRoot $extractRoot
+        $entryNames = @([System.IO.Directory]::GetFileSystemEntries($contentRoot) | ForEach-Object { [System.IO.Path]::GetFileName($_) })
+        if ($entryNames -contains 'backups') {
+            throw "The archive includes a top-level 'backups' entry that could overwrite your backups. Nothing was installed. Use a release zip without that entry."
+        }
         $newVersion = Get-ToolVersionFromFolder -Folder $contentRoot
         if ([string]::IsNullOrWhiteSpace($newVersion)) {
             throw "Could not read `$ToolVersion from the extracted $entrypointName."
@@ -309,6 +313,10 @@ function Install-BraveDebloater {
         $oldStage = Join-Path $Destination ".install-old-$stageId"
         try {
             Copy-DirectoryTree -Source $contentRoot -Target $newStage
+            if ($isWindowsHost) {
+                # The destination may also contain scripts that did not come from this release.
+                Get-ChildItem -LiteralPath $newStage -Filter '*.ps1' -Recurse -File | Unblock-File
+            }
         }
         catch {
             if ([System.IO.Directory]::Exists($newStage)) {
@@ -317,7 +325,6 @@ function Install-BraveDebloater {
             throw "Copying the release into $Destination failed ($($_.Exception.Message)). The existing files were not touched."
         }
 
-        $entryNames = @([System.IO.Directory]::GetFileSystemEntries($newStage) | ForEach-Object { [System.IO.Path]::GetFileName($_) })
         $movedOut = New-Object System.Collections.Generic.List[string]
         $movedIn = New-Object System.Collections.Generic.List[string]
         try {
@@ -353,10 +360,6 @@ function Install-BraveDebloater {
         # Success: the new staging folder is empty and the old one holds only replaced files.
         [System.IO.Directory]::Delete($newStage, $true)
         [System.IO.Directory]::Delete($oldStage, $true)
-
-        if ($isWindowsHost) {
-            Get-ChildItem -LiteralPath $Destination -Filter '*.ps1' -Recurse -File | Unblock-File
-        }
 
         if ([string]::IsNullOrWhiteSpace($previousVersion)) {
             Write-InstallStep "Installed BraveDebloater $newVersion to $Destination"
