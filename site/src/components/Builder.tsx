@@ -302,9 +302,15 @@ export function Builder() {
               </div>
               <p className="mt-4 text-sm leading-relaxed text-muted">
                 {apply
-                  ? "This run saves a backup, then writes the policies. Restart Brave when it finishes."
+                  ? "The tool backs up the policies it changes. Restart Brave after the run."
                   : "This run prints the plan and changes nothing."}{" "}
-                {apply && launcher.id === "script" && "On Linux, start it with sudo pwsh. "}
+                {apply && launcher.id === "script" && (
+                  <>
+                    On Linux, start the command with <code>sudo pwsh</code>. On macOS, mandatory policies need a profile.
+                    Replace <code>-Apply</code> with <code>-ExportPolicyPath ./brave.mobileconfig</code> and install the
+                    file in System Settings.{" "}
+                  </>
+                )}
                 {launcher.hint}
               </p>
             </div>

@@ -395,7 +395,7 @@ function Resolve-LinuxPolicyPath {
 }
 
 function Get-ManagedPolicyJson {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param([Parameter(Mandatory = $true)][string]$Path, [string[]]$PolicyNames = @())
 
     # An empty managed policy file is treated as "no policies" instead of a parse failure so the
     # first apply on a machine with a placeholder file still succeeds.
@@ -405,19 +405,27 @@ function Get-ManagedPolicyJson {
     }
 
     $json = ConvertFrom-JsonText -Json $raw
-    if ($json -isnot [System.Management.Automation.PSCustomObject]) {
+    # ConvertFrom-Json can unwrap an array containing a single object.
+    if ($json -isnot [System.Management.Automation.PSCustomObject] -or -not $raw.TrimStart().StartsWith('{')) {
         throw "Managed policy file $Path does not contain a JSON object. Fix or remove the file, then rerun the command."
     }
 
+    # PowerShell cannot keep two properties differing only in case. Brave treats them as distinct.
+    foreach ($name in $PolicyNames) {
+        $property = $json.PSObject.Properties[$name]
+        if ($null -ne $property -and $property.Name -cne $name) {
+            throw "Policy '$($property.Name)' in '$Path' conflicts with '$name'. Correct the capitalization before retrying."
+        }
+    }
     return $json
 }
 
 function Get-ManagedPolicyJsonForWrite {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param([Parameter(Mandatory = $true)][string]$Path, [string[]]$PolicyNames = @())
 
     # Every write re-serializes the whole file, so dates that this PowerShell cannot keep as text would
     # change in unrelated policies. Stop before the first write instead.
-    $json = Get-ManagedPolicyJson -Path $Path
+    $json = Get-ManagedPolicyJson -Path $Path -PolicyNames $PolicyNames
     if ((Test-JsonDatesMayChange) -and (Test-JsonValueContainsDate -Value $json)) {
         throw "Managed policy file $Path contains date values that PowerShell $($PSVersionTable.PSVersion) would rewrite, so it was not changed. Rerun with PowerShell 7.5 or newer, or Windows PowerShell 5.1."
     }
@@ -550,7 +558,7 @@ function Get-PolicyValue {
     if ($Target.Kind -eq 'JsonFile') {
         if (Test-Path -LiteralPath $Target.Path) {
             try {
-                $json = Get-ManagedPolicyJson -Path $Target.Path
+                $json = Get-ManagedPolicyJson -Path $Target.Path -PolicyNames $Name
                 $property = $json.PSObject.Properties[$Name]
                 if ($null -ne $property) {
                     return [pscustomobject]@{ Exists = $true; Value = $property.Value; Kind = (Get-ManagedPolicyValueKind -Value $property.Value); ReadError = $false }
@@ -743,7 +751,7 @@ function Set-PolicyValue {
     if ($Target.Kind -eq 'JsonFile') {
         $json = [pscustomobject]@{}
         if (Test-Path -LiteralPath $Target.Path) {
-            $json = Get-ManagedPolicyJsonForWrite -Path $Target.Path
+            $json = Get-ManagedPolicyJsonForWrite -Path $Target.Path -PolicyNames $Name
         }
         if ($null -eq $json.PSObject.Properties[$Name]) {
             $json | Add-Member -NotePropertyName $Name -NotePropertyValue $value
@@ -808,7 +816,7 @@ function Remove-PolicyValue {
     }
     if ($Target.Kind -eq 'JsonFile') {
         if (Test-Path -LiteralPath $Target.Path) {
-            $json = Get-ManagedPolicyJsonForWrite -Path $Target.Path
+            $json = Get-ManagedPolicyJsonForWrite -Path $Target.Path -PolicyNames $Name
             $json.PSObject.Properties.Remove($Name)
             Set-ManagedPolicyJsonContent -Path $Target.Path -Json $json
         }
@@ -1024,11 +1032,11 @@ function Test-JsonValuesEqual {
     param($Left, $Right)
 
     if ($Left -is [System.Management.Automation.PSCustomObject] -and $Right -is [System.Management.Automation.PSCustomObject]) {
-        $leftNames = @($Left.PSObject.Properties | ForEach-Object { $_.Name })
-        $rightNames = @($Right.PSObject.Properties | ForEach-Object { $_.Name })
-        if ($leftNames.Count -ne $rightNames.Count) { return $false }
-        foreach ($name in $leftNames) {
-            if ($rightNames -cnotcontains $name -or -not (Test-JsonValuesEqual -Left $Left.PSObject.Properties[$name].Value -Right $Right.PSObject.Properties[$name].Value)) { return $false }
+        if (@($Left.PSObject.Properties).Count -ne @($Right.PSObject.Properties).Count) { return $false }
+        foreach ($property in $Left.PSObject.Properties) {
+            $other = $Right.PSObject.Properties[$property.Name]
+            if ($null -eq $other -or -not [string]::Equals($property.Name, $other.Name, [StringComparison]::Ordinal) -or
+                -not (Test-JsonValuesEqual -Left $property.Value -Right $other.Value)) { return $false }
         }
         return $true
     }
@@ -1039,7 +1047,7 @@ function Test-JsonValuesEqual {
         }
         return $true
     }
-    return ((ConvertTo-Json -InputObject $Left -Depth 100 -Compress) -ceq (ConvertTo-Json -InputObject $Right -Depth 100 -Compress))
+    return [string]::Equals((ConvertTo-Json -InputObject $Left -Depth 100 -Compress), (ConvertTo-Json -InputObject $Right -Depth 100 -Compress), [StringComparison]::Ordinal)
 }
 
 function Test-PolicyValueMatches {
@@ -1051,11 +1059,12 @@ function Test-PolicyValueMatches {
 
     try {
         if ($Type -eq 'DWord' -or $Type -eq 'QWord') {
+            if ((Get-ManagedPolicyValueKind $ActualValue) -ne 'DWord') { return $false }
             return ([int64]$ActualValue -eq [int64]$ExpectedValue)
         }
         if ($Type -eq 'String') {
             # Brave reads string policy values case-sensitively ("OFF" is not the DNS mode "off").
-            return ([string]$ActualValue -ceq [string]$ExpectedValue)
+            return ($ActualValue -is [string] -and [string]::Equals($ActualValue, $ExpectedValue, [StringComparison]::Ordinal))
         }
         if ($Type -eq 'Json') {
             if ($ActualValue -is [string]) {
@@ -1229,6 +1238,7 @@ function ConvertFrom-PlistXml {
     try {
         $document = New-Object System.Xml.XmlDocument
         $document.XmlResolver = $null
+        $document.PreserveWhitespace = $true
         $document.Load($reader)
     }
     finally {

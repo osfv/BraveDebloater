@@ -1,7 +1,29 @@
 #requires -Version 5.1
 
+function Get-RetentionCount {
+    param([System.Collections.IDictionary]$Parameters, [string]$Name, [int]$Maximum)
+
+    # Binding directly to [int] turns blank input into zero, which can prune every backup.
+    if ($Parameters.Keys -notcontains $Name) { return -1 }
+    $value = $Parameters[$Name]
+    $count = 0
+    $text = ([string]$value).Trim()
+    if ($value -is [array] -or $text -notmatch '^[0-9]+$' -or
+        -not [int]::TryParse($text, [ref]$count) -or $count -gt $Maximum -or
+        ($value -isnot [string] -and $value -ne $count)) {
+        throw "-$Name requires a whole number from 0 to $Maximum. No changes were made."
+    }
+    return $count
+}
+
 function Assert-CommandModes {
     param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Parameters)
+
+    foreach ($name in @('UndoFromBackup', 'ExportPolicyPath', 'UserSid', 'PolicyPath', 'BackupDirectory')) {
+        if ($Parameters.Keys -contains $name -and [string]::IsNullOrWhiteSpace($Parameters[$name])) {
+            throw "-$name cannot be blank. Supply a value or omit the parameter. No changes were made."
+        }
+    }
 
     $modes = New-Object System.Collections.Generic.List[string]
     foreach ($name in @('Version', 'Doctor', 'List', 'ListFeatures', 'UndoFromBackup', 'ExportPolicyPath')) {
@@ -11,7 +33,7 @@ function Assert-CommandModes {
     }
     $backupMode = $Parameters.Keys -contains 'ListBackups' -and $Parameters['ListBackups']
     foreach ($name in @('PruneBackupsOlderThanDays', 'KeepLatestBackups')) {
-        if ($Parameters.Keys -contains $name -and $Parameters[$name] -ge 0) {
+        if ($Parameters.Keys -contains $name) {
             $backupMode = $true
         }
     }
@@ -82,12 +104,18 @@ function Get-FullFileSystemPath {
         throw 'Expected a non-empty filesystem path.'
     }
 
+    $provider = $null
+    $drive = $null
     try {
-        return [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
     }
     catch {
         return [System.IO.Path]::GetFullPath($Path)
     }
+    if ($null -ne $provider -and $provider.Name -ne 'FileSystem') {
+        throw "Path '$Path' must be a filesystem path. Choose a file or folder on disk."
+    }
+    return [System.IO.Path]::GetFullPath($resolved)
 }
 
 function Get-FileSystemPathComparison {
@@ -189,7 +217,8 @@ function Get-Utf8FileContent {
 
     # Windows PowerShell 5.1 reads files as ANSI by default, which mangles the UTF-8 that Brave
     # and this tool write. Always read policy, backup, and Preferences JSON as UTF-8.
-    return [System.IO.File]::ReadAllText((Get-FullFileSystemPath -Path $Path), [System.Text.Encoding]::UTF8)
+    # Refuse malformed bytes instead of writing replacement characters into unrelated settings.
+    return [System.IO.File]::ReadAllText((Get-FullFileSystemPath -Path $Path), [Text.UTF8Encoding]::new($true, $true))
 }
 
 function Get-ProfileBackupDirectory {
@@ -254,6 +283,8 @@ function Get-JsonFileContent {
         throw "The file is empty: $Path"
     }
 
+    # Manifests and backups are objects. A singleton array would otherwise unwrap to its first item.
+    if (-not $raw.TrimStart().StartsWith('{')) { throw "Expected a JSON object in '$Path'." }
     return (ConvertFrom-JsonText -Json $raw)
 }
 

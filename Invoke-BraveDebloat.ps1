@@ -55,11 +55,9 @@ param(
 
     [switch]$ListBackups,
 
-    [ValidateRange(-1, 36500)]
-    [int]$PruneBackupsOlderThanDays = -1,
+    $PruneBackupsOlderThanDays,
 
-    [ValidateRange(-1, 100000)]
-    [int]$KeepLatestBackups = -1,
+    $KeepLatestBackups,
 
     [switch]$List,
 
@@ -96,6 +94,8 @@ try {
     $manifest = Get-Manifest
     $platformName = Resolve-PlatformName -Name $Platform
 
+    $PruneBackupsOlderThanDays = Get-RetentionCount $PSBoundParameters 'PruneBackupsOlderThanDays' 36500
+    $KeepLatestBackups = Get-RetentionCount $PSBoundParameters 'KeepLatestBackups' 100000
     Assert-CommandModes -Parameters $PSBoundParameters
     if ($RestoreLegacyProfileFiles -and -not $UndoFromBackup) {
         throw '-RestoreLegacyProfileFiles requires -UndoFromBackup. No changes were made.'
@@ -136,6 +136,9 @@ try {
     $sudoProfileNote = ''
     $explicitProfileRoot = -not [string]::IsNullOrWhiteSpace($ProfileRoot)
     if (-not $explicitProfileRoot) {
+        if ($PSBoundParameters.ContainsKey('ProfileRoot') -and ($IncludeProfilePreferences -or $UndoFromBackup)) {
+            throw '-ProfileRoot cannot be blank. Supply a profile folder or omit the parameter. No changes were made.'
+        }
         $ProfileRoot = Get-DefaultProfileRoot -PlatformName $platformName -Channel $Channel
         $sudoProfileNote = Get-SudoProfileRootNote -PlatformName $platformName -ProfileRoot $ProfileRoot
     }
@@ -147,6 +150,9 @@ try {
         return
     }
 
+    if ($PolicyPath -and (Test-ManagedPolicyPath $PolicyPath)) {
+        Assert-NonProfileOutputPath 'PolicyPath' $PolicyPath $ProfileRoot
+    }
     if ($UndoFromBackup) {
         $allowedUserPolicyPath = if ($userSidSpecified) { Get-RegistryPolicyPath -ScopeName 'CurrentUser' -UserSid $UserSid } else { $null }
         $restoreBackupPath = Resolve-BackupPath -Path $UndoFromBackup -Directory $BackupDirectory
@@ -308,9 +314,11 @@ try {
     # after -Apply, never through the policy backup. Neither may be a file Brave reads its policies from.
     # Checked before anything is written, also for -WhatIf.
     if ($exportRequested) {
+        Assert-NonProfileOutputPath 'ExportPolicyPath' $ExportPolicyPath $ProfileRoot
         Assert-PolicyOutputPath -ParameterName 'ExportPolicyPath' -Path $ExportPolicyPath -Target $policyTarget
     }
     if ($reportRequested) {
+        Assert-NonProfileOutputPath 'ReportPath' $ReportPath $ProfileRoot
         Assert-PolicyOutputPath -ParameterName 'ReportPath' -Path $ReportPath -Target $policyTarget
     }
 
@@ -464,17 +472,19 @@ try {
     $nothingToDo = $skippedPolicies.Count -gt 0 -and $backupPolicyNames.Count -eq 0 -and -not $runProfileCleanup
 
     $backupPath = $null
-    if ($applyChanges -and -not $NoBackup -and -not $nothingToDo) {
+    if ($applyChanges -and -not $nothingToDo) {
         if ($policyTarget.Kind -eq 'JsonFile' -and (Test-Path -LiteralPath $policyTarget.Path)) {
             if ($backupPolicyNames.Count -gt 0) {
-                Get-ManagedPolicyJsonForWrite -Path $policyTarget.Path | Out-Null
+                Get-ManagedPolicyJsonForWrite -Path $policyTarget.Path -PolicyNames $backupPolicyNames.ToArray() | Out-Null
             }
             else {
                 Get-ManagedPolicyJson -Path $policyTarget.Path | Out-Null
             }
         }
-        $backupPath = New-Backup -Directory $BackupDirectory -ScopeName $effectiveScope -Target $policyTarget -PolicyNames $backupPolicyNames.ToArray() -ProfileRoot $ProfileRoot -Manifest $manifest
-        Write-Step "Backup written to $backupPath"
+        if (-not $NoBackup) {
+            $backupPath = New-Backup -Directory $BackupDirectory -ScopeName $effectiveScope -Target $policyTarget -PolicyNames $backupPolicyNames.ToArray() -ProfileRoot $ProfileRoot -Manifest $manifest
+            Write-Step "Backup written to $backupPath"
+        }
     }
 
     # Preview runs annotate each planned write with the value Brave currently has, when the target is readable.

@@ -33,6 +33,14 @@ function Get-OutputGuardMessage {
 $guardDirectory = Join-Path $TempRoot 'output-guard'
 New-DirectoryLiteral -Path $guardDirectory
 $guardOriginal = '{"HomepageLocation":"https://example.com"}'
+$message = Get-OutputGuardMessage @{ ExportPolicyPath = 'Env:policies.json'; Platform = 'Linux'; WhatIf = $true }
+if ($message -notlike '*must be a filesystem path*') { throw "Accepted an environment variable as a file. $message" }
+$guardProfile = Join-Path $guardDirectory 'Default/Preferences'
+Set-TextFileContent -Path $guardProfile -Content $guardOriginal
+foreach ($option in @('ExportPolicyPath', 'PolicyPath')) {
+    $message = Get-OutputGuardMessage @{ Platform = 'Linux'; OnlyFeature = 'Rewards'; ProfileRoot = $guardDirectory; $option = $guardProfile; WhatIf = $true }
+    if ($message -notlike "-$option *Preferences*No changes were made.") { throw "Accepted a profile as -$option. $message" }
+}
 foreach ($case in @(@{ Platform = 'Linux'; Scope = 'CurrentUser'; Name = 'live.json' }, @{ Platform = 'macOS'; Scope = 'LocalMachine'; Name = 'live.plist' })) {
     $livePolicy = Join-Path $guardDirectory $case.Name
     Set-TextFileContent -Path $livePolicy -Content $guardOriginal
@@ -139,6 +147,30 @@ $retentionDirectory = Join-Path $TempRoot 'ModeBackups'
 New-DirectoryLiteral -Path $retentionDirectory
 $retainedFile = Join-Path $retentionDirectory 'BraveDebloater-retain.json'
 Set-TextFileContent -Path $retainedFile -Content '{}'
+foreach ($name in @('UndoFromBackup', 'ExportPolicyPath', 'UserSid', 'PolicyPath', 'BackupDirectory')) {
+    foreach ($blank in @($null, '', '  ')) {
+        $message = Get-OutputGuardMessage @{ $name = $blank; Apply = $true; WhatIf = $true }
+        if ($message -notlike "-$name cannot be blank*") { throw "Blank -$name could select the default write target. $message" }
+    }
+}
+foreach ($name in @('PruneBackupsOlderThanDays', 'KeepLatestBackups')) {
+    $maximum = if ($name -eq 'KeepLatestBackups') { 100000 } else { 36500 }
+    foreach ($invalid in @($null, '', ' ', -1, 0.1, [double]0.9999999999999999, '1.5', ($maximum + 1))) {
+        $message = Get-OutputGuardMessage @{ $name = $invalid; BackupDirectory = $retentionDirectory; Apply = $true; WhatIf = $true }
+        if ($message -notlike "-$name requires a whole number*") { throw "Accepted invalid -$name '$invalid'. $message" }
+    }
+    foreach ($valid in @(0, '10', $maximum)) {
+        $message = Get-OutputGuardMessage @{ $name = $valid; BackupDirectory = $retentionDirectory }
+        if ($message) { throw "Rejected -$name '$valid'. $message" }
+    }
+}
+foreach ($options in @(@{ IncludeProfilePreferences = $true }, @{ UndoFromBackup = 'Latest' })) {
+    $message = Get-OutputGuardMessage ($options + @{ ProfileRoot = ' '; Apply = $true; WhatIf = $true })
+    if ($message -notlike '-ProfileRoot cannot be blank*') { throw "Accepted a blank profile target. $message" }
+}
+if ((Get-NormalizedFeatureName @('Rewards Wallet', "News, Wallet`tVPN")) -join ',' -cne 'Rewards,Wallet,News,VPN') {
+    throw 'Quoted feature lists must support spaces and commas without duplicating features.'
+}
 foreach ($parameters in @(
     @{ Doctor = $true; KeepLatestBackups = 0 },
     @{ List = $true; PruneBackupsOlderThanDays = 0 },
@@ -811,6 +843,45 @@ foreach ($untrustedPath in @('Registry::HKEY_CURRENT_USER\Software\NotBrave', 'R
     if ($failure -notlike '*untrusted registry path*') { throw 'PolicyPath bypassed the Brave registry restore allowlist.' }
 }
 
+$userPath = Get-RegistryPolicyPath -ScopeName CurrentUser -UserSid 'S-1-5-21-1001'
+foreach ($scope in @('CurrentUser', 'LocalMachine')) {
+    $failure = ''
+    try { Assert-BackupRegistryPath -RegistryPath (Get-RegistryPolicyPath $scope) -AllowedUserPolicyPath $userPath }
+    catch { $failure = $_.Exception.Message }
+    if ($failure -notlike '*untrusted registry path*') { throw "-UserSid allowed a $scope restore." }
+}
+foreach ($version in @($true, '1', @(1), @())) {
+    $failure = ''
+    try { Assert-BackupSchemaVersion ([pscustomobject]@{ schemaVersion = $version }) }
+    catch { $failure = $_.Exception.Message }
+    if ($failure -notlike 'Unsupported backup schema version*') { throw 'Accepted a non-integer schema version.' }
+}
+$invalidBackup = Join-Path $TempRoot 'invalid-backup.json'
+$registryBackup = '{"schemaVersion":1,"registryPath":"Registry::HKEY_CURRENT_USER\\Software\\Policies\\BraveSoftware\\Brave","policies":[]}'
+Set-TextFileContent $invalidBackup "[$registryBackup]"
+$message = Get-OutputGuardMessage @{ UndoFromBackup = $invalidBackup }
+if ($message -notlike '*Expected a JSON object*') { throw "Accepted an array as a backup. $message" }
+Set-TextFileContent $invalidBackup $registryBackup
+$message = Get-OutputGuardMessage @{ UndoFromBackup = $invalidBackup; PolicyPath = $policyPath }
+if ($message -notlike '*does not match the selected policy path*') { throw "A file restore accepted a registry backup. $message" }
+
+# Refuse the whole plan before changing even the first key.
+$invalidBytes = [byte[]]([Text.Encoding]::UTF8.GetBytes('{"other":"') + 255 + [Text.Encoding]::UTF8.GetBytes('"}'))
+[IO.File]::WriteAllBytes($policyPath, $invalidBytes)
+$message = Get-OutputGuardMessage @{ Platform = 'Linux'; PolicyPath = $policyPath; OnlyFeature = 'Rewards'; Apply = $true; NoBackup = $true }
+if (-not $message -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($policyPath)) -cne [Convert]::ToBase64String($invalidBytes)) {
+    throw 'Apply replaced invalid UTF-8 bytes in an unrelated policy.'
+}
+foreach ($invalid in @('[{"BraveRewardsDisabled":false}]', '{"bravewalletdisabled":false}')) {
+    Set-TextFileContent $policyPath $invalid
+    foreach ($noBackup in @($true, $false)) {
+        $message = Get-OutputGuardMessage @{ Platform = 'Linux'; PolicyPath = $policyPath; OnlyFeature = 'Rewards Wallet'; Apply = $true; NoBackup = $noBackup; BackupDirectory = $retentionDirectory }
+        if ($message -notmatch 'JSON object|capitalization' -or (Get-Utf8FileContent $policyPath) -cne $invalid) {
+            throw "Unsafe managed policy rewrite. $message"
+        }
+    }
+}
+
 # Setting and removing a managed policy must preserve deeply nested unrelated values.
 $nested = [pscustomobject]@{ marker = 'keep me'; values = @(1, 'two', $false) }
 for ($level = 0; $level -lt 30; $level++) {
@@ -925,6 +996,9 @@ foreach ($priorRules in @('[]', '[{"url_pattern":"https://example.com","blocked_
 
 foreach ($case in @(
     @{ Target = 'Registry'; Name = 'AutofillSettings'; Kind = 'String'; Value = $expectedAutofill; Valid = $true },
+    @{ Target = 'Registry'; Name = 'BraveRewardsDisabled'; Kind = 'DWord'; Value = 4294967296; Valid = $false },
+    @{ Target = 'JsonFile'; Name = 'BraveRewardsDisabled'; Kind = 'DWord'; Value = 4294967296; Valid = $true },
+    @{ Target = 'JsonFile'; Name = 'braverewardsdisabled'; Kind = 'DWord'; Value = 1; Valid = $false },
     @{ Target = 'Registry'; Name = 'AutofillSettings'; Kind = 'Json'; Value = $autofill.value; Valid = $false },
     @{ Target = 'JsonFile'; Name = 'AutofillSettings'; Kind = 'String'; Value = $expectedAutofill; Valid = $false },
     @{ Target = 'JsonFile'; Name = 'BraveRewardsDisabled'; Kind = 'Json'; Value = $autofill.value; Valid = $false },
@@ -1002,6 +1076,7 @@ $emptyRules = ConvertFrom-PlistXml -Text $userSettings -Key Rules
 if ($emptyRules -isnot [System.Collections.IList] -or $emptyRules.Count -ne 0) { throw 'The macOS policy reader lost an empty array.' }
 foreach ($case in @(
         @{ Xml = '<string>automatic</string>'; Expected = 'automatic'; Type = 'String' },
+        @{ Xml = '<string>  </string>'; Expected = '  '; Type = 'String' },
         @{ Xml = '<integer>2</integer>'; Expected = 2; Type = 'DWord' },
         @{ Xml = '<false/>'; Expected = 0; Type = 'DWord' },
         @{ Xml = (ConvertTo-PlistScalar -Value $autofill.value); Expected = $autofill.value; Type = 'Json' }
@@ -1029,6 +1104,11 @@ if ($wideInteger -isnot [long] -or $wideInteger -ne 5000000000) { throw 'A 64-bi
 if ((ConvertTo-ManagedPolicyValue -Definition ([pscustomobject]@{ type = 'DWord'; value = [long]2; preserveValueType = $true })) -isnot [int]) { throw 'A small recorded policy value did not stay a 32-bit integer.' }
 
 # Brave reads string policy values case-sensitively, so a differently cased value is not "already set".
+foreach ($incorrect in @($null, '0', 0.1)) {
+    if (Test-PolicyValueMatches $incorrect 0 DWord) { throw 'A non-integer policy matched DWord zero.' }
+}
+if (Test-PolicyValueMatches 1 '1' String) { throw 'An integer matched a string policy.' }
+if (Test-JsonValuesEqual "e$([char]0x301)" "$([char]0xe9)") { throw 'Undo ignored a change in Unicode normalization.' }
 if (Test-PolicyValueMatches -ActualValue 'OFF' -ExpectedValue 'off' -Type String) { throw 'String policy comparison ignored case.' }
 if (-not (Test-PolicyValueMatches -ActualValue 'off' -ExpectedValue 'off' -Type String)) { throw 'String policy comparison rejected an equal value.' }
 

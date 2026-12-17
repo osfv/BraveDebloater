@@ -23,9 +23,9 @@ function Assert-BackupRegistryPath {
         $targetUserSid = $targetUserPathMatch.Groups[1].Value
         Assert-UserSid -UserSid $targetUserSid
         $isTargetUserPolicyPath = $true
-        if ($RegistryPath -ne $AllowedUserPolicyPath) {
-            throw "Backup contains untrusted registry path '$RegistryPath'. Restore stopped before writing anything."
-        }
+    }
+    if (($isTargetUserPolicyPath -or $AllowedUserPolicyPath) -and $RegistryPath -ne $AllowedUserPolicyPath) {
+        throw "Backup contains untrusted registry path '$RegistryPath'. Select a backup matching -UserSid. Restore stopped before writing anything."
     }
 
     $isDefaultFilePath = (Test-AllowedPolicyPathMatches -RegistryPath $RegistryPath -AllowedPolicyPath '/etc/brave/policies/managed/BraveDebloater.json') -or (Test-DefaultMacOSPolicyPath -Path $RegistryPath)
@@ -123,7 +123,11 @@ function Assert-BackupPolicyList {
     if ($null -eq $Backup.PSObject.Properties['policies']) {
         throw "Backup is missing required property 'policies'."
     }
+    if ($Backup.policies -isnot [System.Collections.IList]) {
+        throw "Backup property 'policies' must be an array."
+    }
 
+    $policyKind = if ($Backup.PSObject.Properties['policyKind']) { [string]$Backup.policyKind } else { 'Registry' }
     foreach ($policy in @($Backup.policies)) {
         $name = [string](Get-RequiredPropertyValue -Object $policy -Name 'name' -Context 'Backup policy')
         $existed = Get-RequiredPropertyValue -Object $policy -Name 'existed' -Context "Backup policy '$name'"
@@ -135,10 +139,12 @@ function Assert-BackupPolicyList {
         if (-not $PolicyDefinitions.ContainsKey($name) -and -not $isDeprecated) {
             throw "Backup policy '$name' is not managed by this manifest."
         }
+        if ($policyKind -ne 'Registry' -and $PolicyDefinitions.Keys -cnotcontains $name -and $DeprecatedPolicyNames -cnotcontains $name) {
+            throw "Backup policy '$name' has incorrect capitalization."
+        }
 
         if ($existed) {
             $kind = [string](Get-RequiredPropertyValue -Object $policy -Name 'kind' -Context "Backup policy '$name'")
-            $policyKind = if ($Backup.PSObject.Properties['policyKind']) { [string]$Backup.policyKind } else { 'Registry' }
             $expectedKind = if ($isDeprecated) { $kind } else { [string]$PolicyDefinitions[$name].type }
             if ($expectedKind -eq 'Json' -and $policyKind -eq 'Registry') { $expectedKind = 'String' }
             $structuredAllowed = -not $isDeprecated -and $expectedKind -eq 'Json' -and $policyKind -in @('JsonFile', 'MacOSDefaults', 'MacOSPlist')
@@ -152,6 +158,9 @@ function Assert-BackupPolicyList {
             $value = Get-RequiredPropertyValue -Object $policy -Name 'value' -Context "Backup policy '$name'"
             if ($kind -eq 'DWord' -and $value -isnot [int] -and $value -isnot [long] -and $value -isnot [bool]) {
                 throw "Backup policy '$name' is DWord but has non-integer value '$value'."
+            }
+            if ($policyKind -eq 'Registry' -and $kind -eq 'DWord' -and ([long]$value -lt [int]::MinValue -or [long]$value -gt [int]::MaxValue)) {
+                throw "Backup policy '$name' is outside the registry DWord range."
             }
             if ($kind -eq 'String' -and $value -isnot [string]) {
                 throw "Backup policy '$name' is String but has non-string value '$value'."
@@ -260,6 +269,9 @@ function Assert-BackupObject {
 
     $registryPath = [string](Get-RequiredPropertyValue -Object $Backup -Name 'registryPath' -Context 'Backup')
     Assert-BackupRegistryPath -RegistryPath $registryPath -AllowedPolicyPath $AllowedPolicyPath -AllowedUserPolicyPath $AllowedUserPolicyPath -DoApply:$DoApply
+    if ($AllowedPolicyPath -and -not (Test-AllowedPolicyPathMatches $registryPath $AllowedPolicyPath)) {
+        throw "Backup contains untrusted registry path '$registryPath'. It does not match the selected policy path '$AllowedPolicyPath'."
+    }
     Assert-BackupPolicyKind -Backup $Backup -RegistryPath $registryPath -AllowedPolicyPath $AllowedPolicyPath
 
     $policyDefinitions = Get-ManifestMap -Object $Manifest.policies
@@ -280,7 +292,7 @@ function Assert-BackupSchemaVersion {
     param([Parameter(Mandatory = $true)]$Backup)
 
     $schemaVersion = Get-RequiredPropertyValue -Object $Backup -Name 'schemaVersion' -Context 'Backup'
-    if ($schemaVersion -ne 1) {
+    if (($schemaVersion -isnot [int] -and $schemaVersion -isnot [long]) -or $schemaVersion -ne 1) {
         throw "Unsupported backup schema version '$schemaVersion'."
     }
 }
@@ -724,9 +736,6 @@ function Restore-RegistryBackup {
                 $backup.registryPath = $selectedPath
             }
         }
-        if (-not (Test-AllowedPolicyPathMatches $backup.registryPath $AllowedPolicyPath)) {
-            throw "Backup contains untrusted registry path '$($backup.registryPath)'. It does not match the selected policy path '$AllowedPolicyPath'."
-        }
     }
     if ($ExplicitProfileRoot) { Set-BackupProfilePathsFromAlias -Backup $backup -ProfileRoot $ProfileRoot }
     Assert-BackupObject -Backup $backup -Manifest $Manifest -BackupPath $BackupPath -ProfileRoot $ProfileRoot -AllowedPolicyPath $AllowedPolicyPath -AllowedUserPolicyPath $AllowedUserPolicyPath -DoApply:$DoApply
@@ -742,6 +751,9 @@ function Restore-RegistryBackup {
     if ($policyTarget.Kind -eq 'JsonFile') {
         # A link here means the authorized path changed. Never follow it to a new destination.
         Assert-LinuxPolicyWritePath -Path $policyTarget.Path
+        if ($DoApply -and $backup.policies.Count -gt 0 -and (Test-Path -LiteralPath $policyTarget.Path)) {
+            Get-ManagedPolicyJsonForWrite -Path $policyTarget.Path -PolicyNames $backup.policies.name | Out-Null
+        }
     }
     # Refused for previews too, so a dry-run never promises a restore that -Apply would turn down.
     if ($policyTarget.Kind -eq 'MacOSPlist' -and (Test-MacOSManagedPreferencesPath -Path $policyTarget.Path)) {
@@ -862,7 +874,7 @@ function Restore-RegistryBackup {
         }
         else {
             if (-not (Test-PathIsUnderDirectory $plan.Path $ProfileRoot -RejectLinks) -or
-                (Get-Utf8FileContent $plan.Path) -cne $plan.Before -or
+                -not [string]::Equals((Get-Utf8FileContent $plan.Path), $plan.Before, [StringComparison]::Ordinal) -or
                 (Test-BraveUsingProfileRoot (Split-Path -Parent (Split-Path -Parent $plan.Path)))) { throw "Profile file '$($plan.Path)' changed or opened during restore. Close Brave and retry." }
             Set-TextFileContent -Path $plan.Path -Content $plan.Content -ProfileRoot $ProfileRoot
             if ($plan.Legacy) { Write-Step "Replaced the entire profile file '$($plan.Path)' with its saved copy." }

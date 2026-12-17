@@ -35,7 +35,7 @@ const WINDOWS =
 
 const PLATFORMS = [
   { marks: [WINDOWS], name: "Windows", text: "Registry policy keys, for one user or the whole machine." },
-  { marks: [siApple.path], name: "macOS", text: "defaults for one user, a managed plist for the machine." },
+  { marks: [siApple.path], name: "macOS", text: "User defaults for recommended policies. Install a profile for mandatory policies." },
   { marks: [siLinux.path], name: "Linux", text: "One JSON file under /etc/brave/policies/managed." },
   {
     marks: [siAndroid.path, siIos.path],
