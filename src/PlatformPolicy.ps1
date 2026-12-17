@@ -197,12 +197,14 @@ function Get-CurrentUserPolicyWriteHint {
     $hive = $null
     try {
         $hive = Get-Item -LiteralPath 'Registry::HKEY_CURRENT_USER' -ErrorAction Stop
-        while ($path) {
+        while ($true) {
             $key = $hive.OpenSubKey($path, [Microsoft.Win32.RegistryKeyPermissionCheck]::Default, $right)
             if ($null -ne $key) {
                 $key.Dispose()
                 return ''
             }
+            # An empty subkey opens the hive itself when even Software is missing.
+            if (-not $path) { return 'Could not open HKEY_CURRENT_USER. Check that the user profile is loaded before retrying.' }
             $right = [System.Security.AccessControl.RegistryRights]::CreateSubKey
             $path = [IO.Path]::GetDirectoryName($path)
         }
@@ -210,7 +212,8 @@ function Get-CurrentUserPolicyWriteHint {
     catch {
         $cause = $_.Exception.GetBaseException()
         if ($cause -isnot [System.Security.SecurityException] -and $cause -isnot [System.UnauthorizedAccessException]) { throw }
-        return "Windows denied write access to HKCU\$path. Run whoami /user in the target account. Ask an administrator to rerun the command with -UserSid and that SID while the user stays signed in."
+        $location = if ($path) { "HKCU\$path" } else { 'HKEY_CURRENT_USER' }
+        return "Windows denied write access to $location. Run whoami /user in the target account. Ask an administrator to rerun the command with -UserSid and that SID while the user stays signed in."
     }
     finally { if ($null -ne $hive) { $hive.Dispose() } }
 }

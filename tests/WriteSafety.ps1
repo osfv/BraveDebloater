@@ -1013,6 +1013,12 @@ if ((Resolve-PlatformName Auto) -eq 'Windows') {
                 throw "Apply did not stop before backup on access denial. $message"
             }
         }
+        $probe.Existing = ''
+        $message = Get-OutputGuardMessage ($options + @{ Apply = $true })
+        if ($message -notlike 'Windows denied write access to HKEY_CURRENT_USER.*' -or
+            $probe.Calls[-1] -cne 'CreateSubKey ' -or (Test-Path -LiteralPath $backupDir)) {
+            throw "Apply missed a read-only hive with no Software key. $message"
+        }
         $probe.Existing = 'Software\Policies\BraveSoftware\Brave'
         $message = Get-OutputGuardMessage ($options + @{ Apply = $true })
         if (-not $message.Contains("HKCU\$($probe.Existing).")) { throw "Missed a read-only Brave key. $message" }
