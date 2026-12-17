@@ -6,16 +6,18 @@ function Get-JsonPathResult {
         [Parameter(Mandatory = $true)][string]$Path
     )
 
-    # Blocked means a parent on the path exists but is not a JSON object (null, a scalar, or an array),
-    # so the value cannot be created there without replacing that parent.
+    # A blocked path cannot be created without replacing an unrelated property.
     $current = $Object
     foreach ($part in ($Path -split '\.')) {
         if ($current -isnot [System.Management.Automation.PSCustomObject]) {
-            return [pscustomobject]@{ exists = $false; value = $null; blocked = $true }
+            return [pscustomobject]@{ exists = $false; value = $null; blocked = $true; reason = 'a parent value is not a JSON object'; label = 'Not an object' }
         }
         $property = $current.PSObject.Properties[$part]
         if ($null -eq $property) {
             return [pscustomobject]@{ exists = $false; value = $null; blocked = $false }
+        }
+        if (-not [string]::Equals($property.Name, $part, [StringComparison]::Ordinal)) {
+            return [pscustomobject]@{ exists = $false; value = $null; blocked = $true; reason = 'a key differs in capitalization'; label = 'Key case mismatch' }
         }
         $current = $property.Value
     }
@@ -167,6 +169,29 @@ function Get-ProfileRestorePlan {
     return [pscustomobject]@{ Path = $target; Before = $currentText; Content = $content; Legacy = $false }
 }
 
+function Assert-NonProfileOutputPath {
+    param([string]$ParameterName, [string]$Path, [string]$ProfileRoot)
+
+    # Cross-platform exports can still overwrite a local profile. Check the host's channels too.
+    $full = Get-FullFileSystemPath $Path
+    $resolved = Resolve-FileSystemLinkPath $full
+    $hostPlatform = Resolve-PlatformName Auto
+    $comparison = if ($hostPlatform -eq 'Linux') { [StringComparison]::Ordinal } else { [StringComparison]::OrdinalIgnoreCase }
+    foreach ($candidate in @($full, $resolved)) {
+        if (-not [string]::Equals([IO.Path]::GetFileName($candidate), 'Preferences', $comparison)) { continue }
+        $roots = @($ProfileRoot) + @(foreach ($channel in @('Stable', 'Beta', 'Nightly')) { Get-DefaultProfileRoot $hostPlatform $channel })
+        foreach ($root in $roots) {
+            if (-not $root) { continue }
+            foreach ($folder in @((Get-FullFileSystemPath $root), (Resolve-FileSystemLinkPath $root))) {
+                $separator = [IO.Path]::DirectorySeparatorChar
+                if ($candidate.StartsWith($folder.TrimEnd($separator) + $separator, $comparison)) {
+                    throw "-$ParameterName '$Path' targets a Brave Preferences file. Choose a separate file. No changes were made."
+                }
+            }
+        }
+    }
+}
+
 function Get-BraveProfilePreferenceFiles {
     param([string]$Root)
 
@@ -308,8 +333,8 @@ function Invoke-ProfilePreferenceCleanup {
             }
             $newRow = { param($Before, $Status) [pscustomobject]@{ Kind = 'Profile'; Name = $path; Feature = $profileLabel; Reason = $file; Before = $Before; NewValue = $newText; Status = $Status } }
             if ($current.blocked) {
-                Write-Warning "Skipping $path in $file because a parent value is not a JSON object. This setting was not changed."
-                [void]$fileRows.Add((& $newRow 'Not an object' 'Skipped'))
+                Write-Warning "Skipping $path in $file because $($current.reason). This setting was not changed."
+                [void]$fileRows.Add((& $newRow $current.label 'Skipped'))
                 continue
             }
             if (-not $current.exists -and -not $createMissing) {
@@ -377,7 +402,7 @@ function Invoke-ProfilePreferenceCleanup {
             # Persist recovery information before each write. A later profile failure must not
             # leave already modified profiles absent from the restore record.
             Update-BackupProfileFiles -BackupPath $BackupPath -ProfileFiles $profileBackups.ToArray()
-            if (-not (Test-PathIsUnderDirectory $file $Root -RejectLinks) -or (Get-Utf8FileContent $file) -cne $raw -or (Test-BraveUsingProfileRoot $Root)) {
+            if (-not (Test-PathIsUnderDirectory $file $Root -RejectLinks) -or -not [string]::Equals((Get-Utf8FileContent $file), $raw, [StringComparison]::Ordinal) -or (Test-BraveUsingProfileRoot $Root)) {
                 throw "Profile '$file' changed or opened during cleanup. Close Brave and retry."
             }
             Set-JsonFileContent -Path $file -Object $json -Depth 100 -ProfileRoot $Root

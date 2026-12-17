@@ -147,12 +147,11 @@ function Get-NormalizedFeatureName {
     # hand over the literal string "News,LeoAI", so comma-separated entries are split here too.
     $normalized = New-Object System.Collections.Generic.List[string]
     foreach ($name in @($Names)) {
-        foreach ($part in (([string]$name) -split ',')) {
-            $trimmed = $part.Trim()
-            if ([string]::IsNullOrWhiteSpace($trimmed)) {
+        foreach ($part in (([string]$name) -split '[,\s]+')) {
+            if (-not $part) {
                 continue
             }
-            Add-StringIfMissing -List $normalized -Value $trimmed
+            Add-StringIfMissing -List $normalized -Value $part
         }
     }
     return $normalized.ToArray()

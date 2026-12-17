@@ -55,6 +55,8 @@ List backups or preview retention cleanup:
 .\Invoke-BraveDebloat.ps1 -KeepLatestBackups 10
 ```
 
+Use whole numbers from 0 to 36500 for days and 0 to 100000 for the number of backups to keep. **Zero can delete every backup** when you add `-Apply`.
+
 Each listed backup shows how many policy values and profile files it holds and which policy target it restores, or why a restore would reject it (for example a missing profile copy or a policy this version does not manage). Add `-Apply` only after the preview lists the backups you expect to delete. Pruning a backup also removes the profile `Preferences` copies that belong only to it.
 
 Apply the default cleanup and lock a safe Shields baseline:
@@ -112,7 +114,7 @@ By default, the tool uses `Extreme` and does not lock Shields. It refuses to app
 
 Use `-Customize` for an interactive yes/no prompt for each cleanup.
 
-Use `-IncludeFeature` and `-ExcludeFeature` for repeatable commands. Names can be separated by spaces or commas, so `-ExcludeFeature News,LeoAI` also works through `powershell -File`, scheduled tasks, and the `BraveDebloat.exe` launcher, where PowerShell hands the list over as one string.
+Use `-IncludeFeature` and `-ExcludeFeature` for repeatable commands. Separate names with commas or quote the whole list when using spaces, as in `-ExcludeFeature "News LeoAI"`. The comma form `-ExcludeFeature News,LeoAI` also works through `powershell -File`, scheduled tasks, and the `BraveDebloat.exe` launcher.
 
 Use `-OnlyFeature` when you want exactly the named cleanups without starting from a preset. Copy-ready examples are in [Turn off one feature](../README.md#turn-off-one-feature).
 
