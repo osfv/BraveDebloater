@@ -28,10 +28,6 @@ jobs:
         shell: pwsh
         run: ./scripts/Test-PolicyManifest.ps1
 
-      - name: Validate behavior
-        shell: pwsh
-        run: ./scripts/Test-Behavior.ps1
-
       - name: Install PowerShell test tools
         shell: pwsh
         run: |
@@ -39,9 +35,29 @@ jobs:
           Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
           Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Force
 
-      - name: Run Pester tests
+      - name: Run behavior checks and Pester tests with coverage
         shell: pwsh
-        run: Invoke-Pester -Path ./tests -CI
+        run: |
+          Import-Module Pester -RequiredVersion 5.7.1
+          $PesterPreference = New-PesterConfiguration
+          # Pester can measure the standalone checks only in the same PowerShell session.
+          $PesterPreference.Run.ScriptBlock = {
+            Describe 'CLI behavior' {
+              It 'passes the behavior and write safety checks' { ./scripts/Test-Behavior.ps1 }
+            }
+          }
+          $PesterPreference.CodeCoverage.Enabled = $true
+          $PesterPreference.CodeCoverage.Path = @('./Invoke-BraveDebloat.ps1', './install.ps1', './src/*.ps1')
+          $PesterPreference.CodeCoverage.OutputFormat = 'Cobertura'
+          $report = "coverage-$env:RUNNER_OS.xml"
+          $PesterPreference.CodeCoverage.OutputPath = $report
+          Invoke-Pester -Path ./tests -CI
+
+          $coverage = ([xml](Get-Content -LiteralPath $report -Raw)).coverage
+          $total = [int]$coverage.'lines-valid'
+          $covered = [int]$coverage.'lines-covered'
+          if ($total -eq 0) { throw 'Pester found no PowerShell lines to measure.' }
+          '**PowerShell line coverage ({0})** {1:P1} ({2} of {3} lines)' -f $env:RUNNER_OS, ($covered / $total), $covered, $total >> $env:GITHUB_STEP_SUMMARY
 
       - name: Run PSScriptAnalyzer
         shell: pwsh
@@ -64,6 +80,49 @@ jobs:
         run: |
           ./scripts/Build-Launcher.ps1 -Version 0.0.0 -OutputPath launcher/BraveDebloat.exe
           ./scripts/Test-Launcher.ps1 -LauncherPath launcher/BraveDebloat.exe
+
+      - name: Save coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ runner.os }}
+          path: coverage-${{ runner.os }}.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  codecov:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download coverage reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*
+          path: coverage
+          merge-multiple: true
+
+      - name: Upload coverage to Codecov
+        id: upload
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        continue-on-error: true
+        with:
+          use_oidc: true
+          files: coverage/coverage-Linux.xml,coverage/coverage-macOS.xml,coverage/coverage-Windows.xml
+          disable_search: true
+          disable_telem: true
+          fail_ci_if_error: true
+
+      - name: Report Codecov upload failure
+        if: steps.upload.outcome == 'failure'
+        run: echo "::warning::Codecov upload failed. See the run summary for coverage and the upload log for details."
 
   macos-brave:
     runs-on: macos-latest
