@@ -36,6 +36,16 @@ Before opening a pull request, run:
 
 The second command should stay a dry-run unless you pass `-Apply`.
 
+## PowerShell coverage
+
+On pull requests and pushes to `main`, CI runs `scripts/Test-Behavior.ps1` inside Pester alongside the tests in `tests/`. Each runner measures `Invoke-BraveDebloat.ps1`, `install.ps1`, and `src/*.ps1`.
+
+The Actions run summary shows line coverage for each platform. For seven days, you can download the Cobertura reports from the `coverage-Linux`, `coverage-macOS`, and `coverage-Windows` artifacts.
+
+[Codecov](https://app.codecov.io/gh/osfv/BraveDebloater) combines the reports. Coverage changes are informational. An upload error triggers a warning. A test failure stops the job.
+
+To enable Codecov, grant the [Codecov GitHub App](https://github.com/apps/codecov) access to this repository. GitHub issues a short-lived identity token (OIDC) for the upload, so you don't need to store a Codecov secret.
+
 ## Policy Template Checks
 
 Validate against a downloaded Brave policy template zip:
