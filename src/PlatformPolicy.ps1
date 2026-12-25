@@ -744,6 +744,32 @@ function Get-PolicyStateNote {
     return [pscustomobject]@{ Text = " Currently $currentText."; AlreadySet = $false }
 }
 
+function Test-PoliciesStored {
+    param(
+        [Parameter(Mandatory = $true)]$Target,
+        [string[]]$PolicyNames,
+        [Parameter(Mandatory = $true)][hashtable]$PolicyDefinitions
+    )
+
+    # Stricter than the preview note: a value Brave would reject for its type (JSON 1 where it expects
+    # true) must still be rewritten. An unreadable target counts as not stored, so the backup reports it.
+    foreach ($name in $PolicyNames) {
+        $definition = $PolicyDefinitions[$name]
+        $current = Get-PolicyValue -Target $Target -Name $name
+        if (-not $current.Exists -or -not (Test-PolicyValueMatches -ActualValue $current.Value -ExpectedValue $definition.value -Type ([string]$definition.type))) {
+            return $false
+        }
+        if ($Target.Kind -eq 'Registry') {
+            $expectedKind = if ($definition.type -eq 'DWord') { 'DWord' } else { 'String' }
+            if ($current.Kind -ne $expectedKind) { return $false }
+        }
+        elseif (-not (Test-JsonValuesEqual -Left $current.Value -Right (ConvertTo-ManagedPolicyValue -Definition $definition))) {
+            return $false
+        }
+    }
+    return $true
+}
+
 function Get-PolicySnapshot {
     param(
         [Parameter(Mandatory = $true)]$Target,

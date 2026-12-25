@@ -50,6 +50,14 @@ These official-template policies were checked and left out:
 - `DefaultBraveRemember1PStorageSetting`: changes storage behavior instead of removing an extra surface.
 - `BraveShieldsDisabledForUrls` and `BraveShieldsEnabledForUrls`: Shield URL lists stay blocked by the safety rules.
 
+`safety.allowedValues` in the manifest lists the values that keep a protection on. They were checked against the `160.1.104.26` ADMX on December 25, 2026:
+
+- `SafeBrowsingProtectionLevel`: `0` turns Safe Browsing off, `1` is standard, `2` is enhanced. The older `SafeBrowsingEnabled` is deprecated; `0` turns it off. The tool never writes either one. Doctor judges them by value.
+- `DefaultBraveAdblockSetting`: `1` allows ads, `2` blocks them.
+- `DefaultBraveFingerprintingV2Setting`: `1` turns protection off, `3` is standard.
+- `DefaultBraveHttpsUpgradeSetting`: `1` allows HTTP, `2` requires HTTPS, `3` prefers HTTPS.
+- `DefaultBraveReferrersSetting`: `1` allows permissive referrers, `2` caps them.
+
 ## Profile Preferences
 
 Brave's policy template has no policy for sponsored new tab images, so the `NewTabBackgrounds` feature stays a profile preference patch. Its paths were checked against the Brave source (`brave/brave-core`, branches `1.95.x` to `1.101.x` and `master`, November 27, 2026):

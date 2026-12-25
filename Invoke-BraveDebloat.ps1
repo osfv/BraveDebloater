@@ -155,8 +155,15 @@ try {
     }
     if ($UndoFromBackup) {
         $allowedUserPolicyPath = if ($userSidSpecified) { Get-RegistryPolicyPath -ScopeName 'CurrentUser' -UserSid $UserSid } else { $null }
-        $restoreBackupPath = Resolve-BackupPath -Path $UndoFromBackup -Directory $BackupDirectory
-        Restore-RegistryBackup -BackupPath $restoreBackupPath -Manifest $manifest -ProfileRoot $ProfileRoot -ExplicitProfileRoot:$explicitProfileRoot -AllowedPolicyPath $PolicyPath -AllowedUserPolicyPath $allowedUserPolicyPath -RestoreLegacyProfileFiles:$RestoreLegacyProfileFiles -DoApply:$applyChanges
+        if ($UndoFromBackup -eq 'Original') {
+            $selectedPolicyPath = if ($allowedUserPolicyPath) { $allowedUserPolicyPath } else { $PolicyPath }
+            $restoreBackupPath, $olderBackupPaths = Resolve-OriginalBackupPaths -Directory $BackupDirectory -SelectedPolicyPath $selectedPolicyPath
+        }
+        else {
+            $restoreBackupPath = Resolve-BackupPath -Path $UndoFromBackup -Directory $BackupDirectory
+            $olderBackupPaths = @()
+        }
+        Restore-RegistryBackup -BackupPath $restoreBackupPath -Original:($UndoFromBackup -eq 'Original') -OlderBackupPaths @($olderBackupPaths | Where-Object { $_ }) -Manifest $manifest -ProfileRoot $ProfileRoot -ExplicitProfileRoot:$explicitProfileRoot -AllowedPolicyPath $PolicyPath -AllowedUserPolicyPath $allowedUserPolicyPath -RestoreLegacyProfileFiles:$RestoreLegacyProfileFiles -DoApply:$applyChanges
         if (-not $applyChanges) {
             if ($isWhatIf) {
                 Write-Step 'Undo preview complete. No files or policies were restored. Rerun with -Apply without -WhatIf to restore the backup.'
@@ -251,7 +258,7 @@ try {
         throw '-DnsOverHttpsTemplates needs -DnsOverHttps Secure or Automatic to say how the resolver is used.'
     }
 
-    Assert-PolicySafety -PolicyNames $policyNames.ToArray() -Manifest $manifest
+    Assert-PolicySafety -PolicyNames $policyNames.ToArray() -Manifest $manifest -PolicyDefinitions $policyDefinitions
 
     $exportRequested = -not [string]::IsNullOrWhiteSpace($ExportPolicyPath)
     $skippedPolicies = [ordered]@{}
@@ -471,6 +478,10 @@ try {
     # Skipping can leave a run with no policy to set, nothing to remove, and no profile cleanup.
     $nothingToDo = $skippedPolicies.Count -gt 0 -and $backupPolicyNames.Count -eq 0 -and -not $runProfileCleanup
 
+    # Backing up a run that changes nothing would make Latest restore the debloated state.
+    $alreadyApplied = $false
+    $profileCheck = @()
+    $profileCheckRows = New-Object System.Collections.Generic.List[object]
     $backupPath = $null
     if ($backupPolicyNames.Count -gt 0) {
         $writeHint = Get-CurrentUserPolicyWriteHint -Target $policyTarget
@@ -488,7 +499,14 @@ try {
                 Get-ManagedPolicyJson -Path $policyTarget.Path | Out-Null
             }
         }
-        if (-not $NoBackup) {
+        $removalCount = $obsoletePolicyNames.Count + $rejectedPolicyNames.Count + $dnsPresentRemovals.Count
+        if ($removalCount -eq 0 -and (Test-PoliciesStored -Target $policyTarget -PolicyNames $policyNames.ToArray() -PolicyDefinitions $policyDefinitions)) {
+            $profileCheck = @(if ($runProfileCleanup) {
+                Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -Patches $profilePatches -CheckForChanges -ReportRows $profileCheckRows 3>&1 6>&1
+            })
+            $alreadyApplied = @($profileCheck | Where-Object { $_ -is [bool] }).Count -eq 0
+        }
+        if (-not $NoBackup -and -not $alreadyApplied) {
             $backupPath = New-Backup -Directory $BackupDirectory -ScopeName $effectiveScope -Target $policyTarget -PolicyNames $backupPolicyNames.ToArray() -ProfileRoot $ProfileRoot -Manifest $manifest
             Write-Step "Backup written to $backupPath"
         }
@@ -533,6 +551,9 @@ try {
             }
             Write-DryRun "Would set $policyName = $plannedValue ($($definition.reason))$($stateNote.Text)"
             $reportStatus = if ($stateNote.AlreadySet) { 'Already set' } else { 'Would set' }
+        }
+        elseif ($alreadyApplied) {
+            $reportStatus = 'Already set'
         }
         elseif ($PSCmdlet.ShouldProcess($policyTarget.Path, "Set $policyName to $plannedValue")) {
             Set-PolicyValue -Target $policyTarget -Name $policyName -Definition $definition
@@ -582,7 +603,15 @@ try {
     }
 
     $updatedProfileFiles = New-Object System.Collections.Generic.List[string]
-    if ($runProfileCleanup) {
+    if ($runProfileCleanup -and $alreadyApplied) {
+        # No backup exists for this run, so report what the check found instead of running cleanup again.
+        # Brave can close in between and leave changes that must not be written without a backup.
+        foreach ($record in $profileCheck) {
+            if ($record -is [System.Management.Automation.WarningRecord]) { Write-Warning $record.Message } else { Write-Host $record }
+        }
+        if ($reportRequested) { $reportRows.AddRange($profileCheckRows) }
+    }
+    elseif ($runProfileCleanup) {
         Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -BackupPath $backupPath -Patches $profilePatches -DoApply:$applyChanges -ReportRows $reportRows -UpdatedFiles $updatedProfileFiles
     }
 
@@ -591,6 +620,10 @@ try {
     $alreadySetSummary = if ($alreadySetCount -gt 0) { " ($alreadySetCount already set)" } else { '' }
     if ($nothingToDo) {
         Write-Step 'Nothing to change: every selected policy was skipped for this target. No policy, backup, or profile files were changed.'
+    }
+    elseif ($alreadyApplied) {
+        $storedSummary = if ($policyNames.Count -gt 0) { " All $($policyNames.Count) selected policy value(s) are already set." } else { '' }
+        Write-Step "Nothing to change.$storedSummary No policy, backup, or profile files were changed."
     }
     elseif (-not $applyChanges) {
         if ($isWhatIf) {
@@ -631,6 +664,9 @@ try {
                 elseif ($nothingToDo) {
                     $undoText = 'Nothing to undo. Every selected policy was skipped, so this run changes nothing.'
                 }
+                elseif ($alreadyApplied) {
+                    $undoText = 'Nothing to undo. This run changed nothing. To undo earlier runs, use -UndoFromBackup Latest or Original.'
+                }
                 elseif (-not $applyChanges -and $NoBackup) {
                     $undoText = 'Nothing to undo. With -NoBackup, the matching -Apply run writes no backup, so it will have no undo command.'
                 }
@@ -650,7 +686,7 @@ try {
                     'DNS over HTTPS' = if ($null -ne $dnsPlan) { $dnsPlan.Summary } else { 'Not managed' }
                     'Features' = if ($customFeatureRequested) { $selectedFeatureIds -join ', ' } else { 'Preset default' }
                     'Profile preferences' = $profileSummary
-                    'Backup' = if ($null -ne $backupPath) { $backupPath } elseif ($nothingToDo) { 'None (nothing to change)' } elseif ($NoBackup) { 'None (-NoBackup)' } else { 'Written on -Apply' }
+                    'Backup' = if ($null -ne $backupPath) { $backupPath } elseif ($nothingToDo -or $alreadyApplied) { 'None (nothing to change)' } elseif ($NoBackup) { 'None (-NoBackup)' } else { 'Written on -Apply' }
                 }
                 $report = [pscustomobject]@{
                     Mode = $reportMode; ToolVersion = $ToolVersion; GeneratedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz')

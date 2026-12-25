@@ -271,6 +271,31 @@ foreach ($policyName in $policies.Keys) {
     }
 }
 
+# Values that keep Brave's protections on, checked against the Brave template. Loosening one is a safety change.
+$expectedAllowedValues = @{
+    SafeBrowsingProtectionLevel = '1,2'
+    SafeBrowsingEnabled = '1'
+    DefaultBraveAdblockSetting = '2'
+    DefaultBraveFingerprintingV2Setting = '3'
+    DefaultBraveHttpsUpgradeSetting = '2,3'
+    DefaultBraveReferrersSetting = '2'
+}
+$allowedValues = Get-ObjectMap -Object $manifest.safety.allowedValues
+foreach ($name in @($expectedAllowedValues.Keys) + @($allowedValues.Keys)) {
+    if (-not $allowedValues.ContainsKey($name) -or (@($allowedValues[$name]) -join ',') -cne $expectedAllowedValues[$name]) {
+        throw "safety.allowedValues for '$name' must be '$($expectedAllowedValues[$name])'."
+    }
+    if ($policies.ContainsKey($name) -and $policies[$name].type -ne 'DWord') {
+        throw "Policy '$name' must be a DWord. Brave ignores a protection level stored as text."
+    }
+    if ($policies.ContainsKey($name) -and @($allowedValues[$name]) -notcontains $policies[$name].value) {
+        throw "Policy '$name' has unsafe value '$($policies[$name].value)'. Use one of: $(@($allowedValues[$name]) -join ', ')."
+    }
+}
+foreach ($name in @('SafeBrowsingProtectionLevel', 'SafeBrowsingEnabled')) {
+    if ($blockedNames -notcontains $name) { throw "safety.blockedPolicyNames must include '$name'." }
+}
+
 $autofill = $policies['AutofillSettings']
 if ($null -eq $autofill -or $autofill.type -ne 'Json' -or $autofill.value -isnot [System.Collections.IList] -or $autofill.value.Count -ne 1 -or $autofill.value[0].url_pattern -cne '*' -or ($autofill.value[0].blocked_types -join ',') -cne 'contact_info,payments') {
     throw 'AutofillSettings must block only contact_info and payments on all sites using a structured rule.'

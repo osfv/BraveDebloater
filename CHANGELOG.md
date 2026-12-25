@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `-UndoFromBackup Original` restores the earliest saved value of each policy and profile preference for one policy target. Profile preferences you changed after the last run stay as they are, and whole-file profile copies from v0.9.4 and earlier are left out. Use it after several runs, such as `Standard` followed by `Extreme`, where `Latest` only undoes the last one.
+- An `-Apply` run that would change nothing no longer writes a backup or rewrites policies. Before, applying twice made `-UndoFromBackup Latest` restore the already debloated state.
+- The tool refuses to write `SafeBrowsingProtectionLevel` and `SafeBrowsingEnabled`, and refuses Shields values that turn protection off. `-Doctor` now warns when a policy turns off Safe Browsing or a Shields default, and stays quiet when a policy keeps it on.
+
 ## 0.11.1 - 2026-12-17
 
 - **For scripts that manage backups:** `-KeepLatestBackups` and `-PruneBackupsOlderThanDays` now reject blank, negative and fractional counts. Omit an option instead of passing `-1` to leave it off. An explicit `0` can still remove every backup with `-Apply`. Both parameters now bind as `Object` so the script can validate input before PowerShell converts it to a number.

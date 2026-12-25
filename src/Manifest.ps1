@@ -399,10 +399,31 @@ function New-DnsControlDefinition {
     }
 }
 
+function Get-UnsafePolicyValueMessage {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        $Value,
+        [Parameter(Mandatory = $true)]$Manifest
+    )
+
+    # Some protection policies are safe or harmful depending on their value. Returns '' for safe values.
+    $rule = $Manifest.safety.allowedValues.PSObject.Properties[$Name]
+    if ($null -eq $rule) {
+        return ''
+    }
+    foreach ($allowed in @($rule.Value)) {
+        if (Test-PolicyValueMatches -ActualValue $Value -ExpectedValue $allowed -Type 'DWord') {
+            return ''
+        }
+    }
+    return "'$Name' is set to '$Value', which does not keep Brave's protection on. Safe values: $(@($rule.Value) -join ', ')."
+}
+
 function Assert-PolicySafety {
     param(
         [string[]]$PolicyNames,
-        [Parameter(Mandatory = $true)]$Manifest
+        [Parameter(Mandatory = $true)]$Manifest,
+        [hashtable]$PolicyDefinitions = @{}
     )
 
     $blockedNames = @($Manifest.safety.blockedPolicyNames)
@@ -416,6 +437,13 @@ function Assert-PolicySafety {
         foreach ($pattern in $blockedPatterns) {
             if ($policyName -match $pattern) {
                 throw "Refusing to apply '$policyName' because it matches protected pattern '$pattern'."
+            }
+        }
+
+        if ($PolicyDefinitions.ContainsKey($policyName)) {
+            $unsafeValue = Get-UnsafePolicyValueMessage -Name $policyName -Value $PolicyDefinitions[$policyName].value -Manifest $Manifest
+            if ($unsafeValue) {
+                throw "Refusing to apply an unsafe value. $unsafeValue"
             }
         }
     }
@@ -442,7 +470,7 @@ function Assert-MobilePolicySupport {
 
 function Get-PolicySafetyFinding {
     param(
-        [string[]]$PolicyNames,
+        [object[]]$Entries,
         [Parameter(Mandatory = $true)]$Manifest
     )
 
@@ -450,7 +478,17 @@ function Get-PolicySafetyFinding {
     $blockedNames = @($Manifest.safety.blockedPolicyNames)
     $blockedPatterns = @($Manifest.safety.blockedNamePatterns)
 
-    foreach ($policyName in $PolicyNames) {
+    foreach ($entry in @($Entries)) {
+        $policyName = [string]$entry.Name
+        # An organization can turn Safe Browsing on by policy. Judge these policies by value, not by name.
+        if ($null -ne $Manifest.safety.allowedValues.PSObject.Properties[$policyName]) {
+            $unsafeValue = Get-UnsafePolicyValueMessage -Name $policyName -Value $entry.Value -Manifest $Manifest
+            if ($unsafeValue) {
+                [void]$findings.Add($unsafeValue)
+            }
+            continue
+        }
+
         if ($blockedNames -contains $policyName) {
             [void]$findings.Add("Protected policy '$policyName' is present.")
             continue

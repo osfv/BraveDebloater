@@ -339,12 +339,119 @@ function Resolve-BackupPath {
         return $Path
     }
 
-    $latest = (Get-BackupSummary -Directory $Directory).Latest
+    $summary = Get-BackupSummary -Directory $Directory
+    $latest = $summary.Latest
     if ([string]::IsNullOrWhiteSpace($latest)) {
         throw "No backups found in $(Get-FullFileSystemPath -Path $Directory). Pass a backup file to -UndoFromBackup, or point -BackupDirectory at the folder that holds your backups."
     }
     Write-Step "Latest backup: $latest"
+    if ($summary.Count -gt 1) {
+        Write-Step 'Latest undoes only the most recent run that saved a backup. To return to the earliest saved values, use -UndoFromBackup Original.'
+    }
     return $latest
+}
+
+function Test-SamePolicyTarget {
+    param([string]$Left, [string]$Right)
+
+    if (-not (Test-ManagedPolicyPath -Path $Left) -or -not (Test-ManagedPolicyPath -Path $Right)) { return $Left -eq $Right }
+    if (Test-AllowedPolicyPathMatches -RegistryPath $Left -AllowedPolicyPath $Right) { return $true }
+    # Older backups can record a link to the policy file, and -PolicyPath can name one. This only groups
+    # backups. Read-RestorableBackup still decides whether a linked path may be restored.
+    return (Test-AllowedPolicyPathMatches -RegistryPath (Resolve-FileSystemLinkPath -Path $Left) -AllowedPolicyPath (Resolve-FileSystemLinkPath -Path $Right))
+}
+
+function Resolve-OriginalBackupPaths {
+    param(
+        [string]$Directory,
+        [string]$SelectedPolicyPath
+    )
+
+    # Every backup for one policy target, newest first. A backup that cannot be read might hold the
+    # original values, so stop instead of restoring later ones and calling them original.
+    $files = @(Get-BackupFiles -Directory $Directory)
+    if ($files.Count -eq 0) {
+        throw "No backups found in $(Get-FullFileSystemPath -Path $Directory). Pass a backup file to -UndoFromBackup, or point -BackupDirectory at the folder that holds your backups."
+    }
+    $entries = @(foreach ($file in $files) {
+        try {
+            $backup = Get-JsonFileContent -Path $file.FullName
+            $target = [string](Get-RequiredPropertyValue -Object $backup -Name 'registryPath' -Context 'Backup')
+            # Copying a backup folder changes file times, so prefer the time recorded in the backup.
+            $created = [DateTimeOffset]$file.LastWriteTime
+            if ($null -ne $backup.PSObject.Properties['createdAt']) { $created = [DateTimeOffset]$backup.createdAt }
+        }
+        catch {
+            throw "Cannot find the original values because backup '$($file.FullName)' could not be read: $($_.Exception.Message) Move that file out of the folder, or pass one backup file to -UndoFromBackup. Nothing was restored."
+        }
+        [pscustomobject]@{ Path = $file.FullName; Target = $target; Created = $created }
+    })
+    $entries = @($entries | Sort-Object Created -Descending)
+
+    $target = $entries[0].Target
+    if ($SelectedPolicyPath -and @($entries | Where-Object { Test-SamePolicyTarget $_.Target $SelectedPolicyPath }).Count -gt 0) {
+        $target = $SelectedPolicyPath
+    }
+    $selected = @($entries | Where-Object { Test-SamePolicyTarget $_.Target $target })
+    Write-Step "Original values: using $($selected.Count) backup(s) of $($target -replace '^Registry::', ''). The oldest is $($selected[-1].Path)."
+    if ($selected.Count -lt $entries.Count) {
+        Write-Step "Left out $($entries.Count - $selected.Count) backup(s) of other policy targets. Run -ListBackups to see them, then pass a file to -UndoFromBackup to restore it."
+    }
+    return $selected.Path
+}
+
+function Merge-BackupHistory {
+    param([Parameter(Mandatory = $true)][object[]]$Backups)
+
+    # Backups arrive newest first. Each policy and profile preference takes the value from the oldest
+    # backup that recorded it, because later backups can already contain values this tool wrote.
+    $policies = [ordered]@{}
+    # Linux can hold profile folders that differ only in case, so these keys must not ignore it.
+    $profileFiles = [System.Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    $patches = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $wholeFiles = New-Object System.Collections.Generic.List[string]
+    $ignoreCase = (Get-FileSystemPathComparison) -eq [StringComparison]::OrdinalIgnoreCase
+    for ($index = $Backups.Count - 1; $index -ge 0; $index--) {
+        $backup = $Backups[$index]
+        foreach ($policy in @($backup.policies)) {
+            if (-not $policies.Contains([string]$policy.name)) { $policies[[string]$policy.name] = $policy }
+        }
+        if ($null -eq $backup.PSObject.Properties['profileFiles']) { continue }
+        foreach ($file in @($backup.profileFiles)) {
+            $path = [string]$file.originalPath
+            if ($null -eq $file.PSObject.Properties['changedPreferences']) {
+                Add-StringIfMissing -List $wholeFiles -Value $path
+                continue
+            }
+            if ($file.changedPreferences -isnot [System.Collections.IList]) { throw 'Invalid changedPreferences in the profile backup.' }
+            $fileKey = Get-FullFileSystemPath -Path $path
+            if ($ignoreCase) { $fileKey = $fileKey.ToUpperInvariant() }
+            foreach ($patch in $file.changedPreferences) {
+                $preference = [string](Get-RequiredPropertyValue -Object $patch -Name path -Context 'Profile backup patch')
+                $value = Get-RequiredPropertyValue -Object $patch -Name value -Context 'Profile backup patch'
+                $key = "$fileKey|$preference"
+                if ($patches.ContainsKey($key)) {
+                    # Undo compares the live value with what the most recent run wrote.
+                    $patches[$key].value = $value
+                    continue
+                }
+                $patches[$key] = [pscustomobject]@{ path = $preference; value = $value }
+                $sourceKey = "$index|$fileKey"
+                if (-not $profileFiles.Contains($sourceKey)) {
+                    $profileFiles[$sourceKey] = [pscustomobject]@{ originalPath = $path; sourcePath = $file.sourcePath; changedPreferences = (New-Object System.Collections.Generic.List[object]) }
+                }
+                [void]$profileFiles[$sourceKey].changedPreferences.Add($patches[$key])
+            }
+        }
+    }
+    foreach ($path in $wholeFiles) {
+        Write-Warning "Left out the whole-file copy of '$path' saved by v0.9.4 or earlier. To restore that profile, pass its backup file to -UndoFromBackup."
+    }
+
+    $merged = $Backups[0].PSObject.Copy()
+    $merged.policies = @($policies.Values)
+    $merged | Add-Member -NotePropertyName profileFiles -NotePropertyValue @($profileFiles.Values) -Force
+    return $merged
 }
 
 function ConvertTo-CommandLineArgument {
@@ -700,7 +807,7 @@ function Update-BackupProfileFiles {
     Set-JsonFileContent -Path $BackupPath -Object $backup -Depth 20
 }
 
-function Restore-RegistryBackup {
+function Read-RestorableBackup {
     param(
         [string]$BackupPath,
         [Parameter(Mandatory = $true)]$Manifest,
@@ -708,8 +815,7 @@ function Restore-RegistryBackup {
         [switch]$ExplicitProfileRoot,
         [string]$AllowedPolicyPath,
         [string]$AllowedUserPolicyPath,
-        [switch]$DoApply,
-        [switch]$RestoreLegacyProfileFiles
+        [switch]$DoApply
     )
 
     if (-not (Test-Path -LiteralPath $BackupPath)) {
@@ -739,6 +845,41 @@ function Restore-RegistryBackup {
     }
     if ($ExplicitProfileRoot) { Set-BackupProfilePathsFromAlias -Backup $backup -ProfileRoot $ProfileRoot }
     Assert-BackupObject -Backup $backup -Manifest $Manifest -BackupPath $BackupPath -ProfileRoot $ProfileRoot -AllowedPolicyPath $AllowedPolicyPath -AllowedUserPolicyPath $AllowedUserPolicyPath -DoApply:$DoApply
+    if ($null -ne $backup.PSObject.Properties['profileFiles']) {
+        foreach ($profileFile in @($backup.profileFiles)) {
+            $profileFile | Add-Member -NotePropertyName sourcePath -NotePropertyValue (Resolve-ProfileBackupCopy $profileFile $BackupPath) -Force
+        }
+    }
+    return $backup
+}
+
+function Restore-RegistryBackup {
+    param(
+        [string]$BackupPath,
+        # Restore the earliest value recorded in -BackupPath or -OlderBackupPaths (same target, newest first).
+        [switch]$Original,
+        [string[]]$OlderBackupPaths = @(),
+        [Parameter(Mandatory = $true)]$Manifest,
+        [string]$ProfileRoot,
+        [switch]$ExplicitProfileRoot,
+        [string]$AllowedPolicyPath,
+        [string]$AllowedUserPolicyPath,
+        [switch]$DoApply,
+        [switch]$RestoreLegacyProfileFiles
+    )
+
+    $readOptions = @{
+        Manifest = $Manifest; ProfileRoot = $ProfileRoot; ExplicitProfileRoot = $ExplicitProfileRoot
+        AllowedPolicyPath = $AllowedPolicyPath; AllowedUserPolicyPath = $AllowedUserPolicyPath; DoApply = $DoApply
+    }
+    $backup = Read-RestorableBackup -BackupPath $BackupPath @readOptions
+    if ($Original) {
+        $history = @($backup) + @(foreach ($olderPath in $OlderBackupPaths) {
+            try { Read-RestorableBackup -BackupPath $olderPath @readOptions }
+            catch { throw "Backup '$olderPath' cannot be used to find the original values: $($_.Exception.Message)" }
+        })
+        $backup = Merge-BackupHistory -Backups $history
+    }
     $policyTarget = [pscustomobject]@{
         Platform = if ($backup.PSObject.Properties['platform']) { [string]$backup.platform } else { 'Windows' }
         Kind = if ($backup.PSObject.Properties['policyKind']) { [string]$backup.policyKind } else { 'Registry' }
@@ -783,10 +924,19 @@ function Restore-RegistryBackup {
         }
     }
 
-    $profilePlans = @(foreach ($profileFile in $profileFiles) {
-        $source = Resolve-ProfileBackupCopy $profileFile $BackupPath
-        Get-ProfileRestorePlan -ProfileFile $profileFile -Source $source -Manifest $Manifest
-    })
+    $profilePlans = New-Object System.Collections.Generic.List[object]
+    foreach ($profileFile in $profileFiles) {
+        # Merged backups can restore one Preferences file from several copies. Plan a single write for it.
+        $planned = @($profilePlans | Where-Object { [string]::Equals($_.Path, [string]$profileFile.originalPath, (Get-FileSystemPathComparison)) }) | Select-Object -First 1
+        $planOptions = @{}
+        if ($null -ne $planned) {
+            if ($null -eq $planned.Before) { continue }
+            $planOptions.CurrentText = if ($null -ne $planned.Content) { $planned.Content } else { $planned.Before }
+        }
+        $plan = Get-ProfileRestorePlan -ProfileFile $profileFile -Source $profileFile.sourcePath -Manifest $Manifest @planOptions
+        if ($null -eq $planned) { [void]$profilePlans.Add($plan) }
+        elseif ($null -ne $plan.Content) { $planned.Content = $plan.Content }
+    }
     $legacyPlans = @($profilePlans | Where-Object { $_.Legacy -and $null -ne $_.Content })
     $promptForLegacy = $DoApply -and -not $RestoreLegacyProfileFiles -and $legacyPlans.Count -gt 0 -and (Test-LegacyProfileUndoInteractive)
     foreach ($plan in $legacyPlans) {
@@ -883,7 +1033,7 @@ function Restore-RegistryBackup {
     }
     if ($DoApply) {
         if ($skippedPolicies -gt 0 -or $skippedProfiles -gt 0) {
-            Write-Step "Undo finished with skips. Processed $($policies.Count - $skippedPolicies) of $($policies.Count) policy entries. Skipped $skippedProfiles of $($profileFiles.Count) profile files."
+            Write-Step "Undo finished with skips. Processed $($policies.Count - $skippedPolicies) of $($policies.Count) policy entries. Skipped $skippedProfiles of $($profilePlans.Count) profile files."
         }
         else {
             Write-Step 'Undo complete. Restart Brave, then open brave://policy to check the restored policies.'
