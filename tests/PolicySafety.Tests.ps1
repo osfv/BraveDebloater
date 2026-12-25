@@ -70,6 +70,7 @@ Describe 'Policy write safeguards at the command line' {
         $run = @{ OnlyFeature = 'Rewards'; IncludeProfilePreferences = $true; Apply = $true }
         & $scriptPath @options @run 6>$null
         $applied = [IO.File]::ReadAllText($policyPath)
+        $cleaned = [IO.File]::ReadAllText($file)
         $report = Join-Path $directory 'report.html'
 
         $output = & $scriptPath @options @run -ReportPath $report -NoOpenReport 6>&1 | Out-String
@@ -79,11 +80,24 @@ Describe 'Policy write safeguards at the command line' {
         $html | Should -BeLike '*0 changes were made. 2 already set.*'
         $html | Should -BeLike '*Nothing to undo. This run changed nothing.*'
         [IO.File]::ReadAllText($policyPath) | Should -BeExactly $applied
+        [IO.File]::ReadAllText($file) | Should -BeExactly $cleaned
         @(Get-ChildItem -LiteralPath $options.BackupDirectory -Filter '*.json') | Should -HaveCount 1
 
         & $scriptPath @options -UndoFromBackup Latest -Apply 6>$null
         (Get-Content -LiteralPath $policyPath -Raw | ConvertFrom-Json).PSObject.Properties.Name | Should -Not -Contain 'BraveRewardsDisabled'
         (Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).brave.rewards.enabled | Should -BeTrue
+    }
+
+    It 'keeps the profile warning and report row when nothing else changes' {
+        [IO.File]::WriteAllText($policyPath, '{"BraveRewardsDisabled":true}')
+        $profileDirectory = New-Item -ItemType Directory -Path (Join-Path $options.ProfileRoot 'Default') -Force
+        [IO.File]::WriteAllText((Join-Path $profileDirectory.FullName 'Preferences'), '{broken')
+        $report = Join-Path $directory 'report.html'
+        $output = & $scriptPath @options -OnlyFeature Rewards -IncludeProfilePreferences -Apply -ReportPath $report -NoOpenReport 3>&1 6>&1 | Out-String -Width 4096
+        [regex]::Matches($output, 'Skipping invalid profile Preferences file').Count | Should -Be 1
+        $output | Should -BeLike '*Nothing to change.*'
+        Get-Content -LiteralPath $report -Raw | Should -BeLike '*Invalid Preferences file.*'
+        $options.BackupDirectory | Should -Not -Exist
     }
 
     It 'still backs up and applies when only <Problem>' -TestCases @(
@@ -110,6 +124,7 @@ Describe 'Policy write safeguards at the command line' {
         & $scriptPath @options -Preset Extreme -Apply 6>$null
         $applied = [IO.File]::ReadAllText($policyPath)
 
+        & $scriptPath @options -UndoFromBackup Latest 6>&1 | Out-String -Width 4096 | Should -BeLike '*use -UndoFromBackup Original*'
         $preview = & $scriptPath @options -UndoFromBackup Original 6>&1 | Out-String
         $preview | Should -BeLike '*using 3 backup(s)*'
         [regex]::Matches($preview, 'BraveRewardsDisabled').Count | Should -Be 1

@@ -163,7 +163,7 @@ try {
             $restoreBackupPath = Resolve-BackupPath -Path $UndoFromBackup -Directory $BackupDirectory
             $olderBackupPaths = @()
         }
-        Restore-RegistryBackup -BackupPath $restoreBackupPath -OlderBackupPaths @($olderBackupPaths | Where-Object { $_ }) -Manifest $manifest -ProfileRoot $ProfileRoot -ExplicitProfileRoot:$explicitProfileRoot -AllowedPolicyPath $PolicyPath -AllowedUserPolicyPath $allowedUserPolicyPath -RestoreLegacyProfileFiles:$RestoreLegacyProfileFiles -DoApply:$applyChanges
+        Restore-RegistryBackup -BackupPath $restoreBackupPath -Original:($UndoFromBackup -eq 'Original') -OlderBackupPaths @($olderBackupPaths | Where-Object { $_ }) -Manifest $manifest -ProfileRoot $ProfileRoot -ExplicitProfileRoot:$explicitProfileRoot -AllowedPolicyPath $PolicyPath -AllowedUserPolicyPath $allowedUserPolicyPath -RestoreLegacyProfileFiles:$RestoreLegacyProfileFiles -DoApply:$applyChanges
         if (-not $applyChanges) {
             if ($isWhatIf) {
                 Write-Step 'Undo preview complete. No files or policies were restored. Rerun with -Apply without -WhatIf to restore the backup.'
@@ -480,6 +480,8 @@ try {
 
     # Backing up a run that changes nothing would make Latest restore the debloated state.
     $alreadyApplied = $false
+    $profileCheck = @()
+    $profileCheckRows = New-Object System.Collections.Generic.List[object]
     $backupPath = $null
     if ($backupPolicyNames.Count -gt 0) {
         $writeHint = Get-CurrentUserPolicyWriteHint -Target $policyTarget
@@ -499,7 +501,10 @@ try {
         }
         $removalCount = $obsoletePolicyNames.Count + $rejectedPolicyNames.Count + $dnsPresentRemovals.Count
         if ($removalCount -eq 0 -and (Test-PoliciesStored -Target $policyTarget -PolicyNames $policyNames.ToArray() -PolicyDefinitions $policyDefinitions)) {
-            $alreadyApplied = -not ($runProfileCleanup -and (Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -Patches $profilePatches -CheckForChanges 3>$null 6>$null))
+            $profileCheck = @(if ($runProfileCleanup) {
+                Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -Patches $profilePatches -CheckForChanges -ReportRows $profileCheckRows 3>&1 6>&1
+            })
+            $alreadyApplied = @($profileCheck | Where-Object { $_ -is [bool] }).Count -eq 0
         }
         if (-not $NoBackup -and -not $alreadyApplied) {
             $backupPath = New-Backup -Directory $BackupDirectory -ScopeName $effectiveScope -Target $policyTarget -PolicyNames $backupPolicyNames.ToArray() -ProfileRoot $ProfileRoot -Manifest $manifest
@@ -598,7 +603,15 @@ try {
     }
 
     $updatedProfileFiles = New-Object System.Collections.Generic.List[string]
-    if ($runProfileCleanup) {
+    if ($runProfileCleanup -and $alreadyApplied) {
+        # No backup exists for this run, so report what the check found instead of running cleanup again.
+        # Brave can close in between and leave changes that must not be written without a backup.
+        foreach ($record in $profileCheck) {
+            if ($record -is [System.Management.Automation.WarningRecord]) { Write-Warning $record.Message } else { Write-Host $record }
+        }
+        if ($reportRequested) { $reportRows.AddRange($profileCheckRows) }
+    }
+    elseif ($runProfileCleanup) {
         Invoke-ProfilePreferenceCleanup -Root $ProfileRoot -Manifest $manifest -BackupPath $backupPath -Patches $profilePatches -DoApply:$applyChanges -ReportRows $reportRows -UpdatedFiles $updatedProfileFiles
     }
 

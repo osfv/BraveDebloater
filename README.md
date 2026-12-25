@@ -116,7 +116,7 @@ Open the exported file and install it in System Settings > General > Device Mana
 .\Invoke-BraveDebloat.ps1 -UndoFromBackup Latest -Apply
 ```
 
-`Latest` undoes the most recent run. If you applied more than once, use `Original` in its place to go back to the earliest values in your backups.
+`Latest` undoes the most recent run that saved a backup. If you applied more than once, use `Original` in its place to go back to the earliest values in your backups.
 
 ## What It Removes
 

@@ -351,6 +351,16 @@ function Resolve-BackupPath {
     return $latest
 }
 
+function Test-SamePolicyTarget {
+    param([string]$Left, [string]$Right)
+
+    if (-not (Test-ManagedPolicyPath -Path $Left) -or -not (Test-ManagedPolicyPath -Path $Right)) { return $Left -eq $Right }
+    if (Test-AllowedPolicyPathMatches -RegistryPath $Left -AllowedPolicyPath $Right) { return $true }
+    # Older backups can record a link to the policy file, and -PolicyPath can name one. This only groups
+    # backups. Read-RestorableBackup still decides whether a linked path may be restored.
+    return (Test-AllowedPolicyPathMatches -RegistryPath (Resolve-FileSystemLinkPath -Path $Left) -AllowedPolicyPath (Resolve-FileSystemLinkPath -Path $Right))
+}
+
 function Resolve-OriginalBackupPaths {
     param(
         [string]$Directory,
@@ -378,16 +388,11 @@ function Resolve-OriginalBackupPaths {
     })
     $entries = @($entries | Sort-Object Created -Descending)
 
-    $sameTarget = {
-        param($Left, $Right)
-        if (Test-ManagedPolicyPath -Path $Right) { return (Test-AllowedPolicyPathMatches -RegistryPath $Left -AllowedPolicyPath $Right) }
-        return $Left -eq $Right
-    }
     $target = $entries[0].Target
-    if ($SelectedPolicyPath -and @($entries | Where-Object { & $sameTarget $_.Target $SelectedPolicyPath }).Count -gt 0) {
+    if ($SelectedPolicyPath -and @($entries | Where-Object { Test-SamePolicyTarget $_.Target $SelectedPolicyPath }).Count -gt 0) {
         $target = $SelectedPolicyPath
     }
-    $selected = @($entries | Where-Object { & $sameTarget $_.Target $target })
+    $selected = @($entries | Where-Object { Test-SamePolicyTarget $_.Target $target })
     Write-Step "Original values: using $($selected.Count) backup(s) of $($target -replace '^Registry::', ''). The oldest is $($selected[-1].Path)."
     if ($selected.Count -lt $entries.Count) {
         Write-Step "Left out $($entries.Count - $selected.Count) backup(s) of other policy targets. Run -ListBackups to see them, then pass a file to -UndoFromBackup to restore it."
@@ -401,7 +406,8 @@ function Merge-BackupHistory {
     # Backups arrive newest first. Each policy and profile preference takes the value from the oldest
     # backup that recorded it, because later backups can already contain values this tool wrote.
     $policies = [ordered]@{}
-    $profileFiles = [ordered]@{}
+    # Linux can hold profile folders that differ only in case, so these keys must not ignore it.
+    $profileFiles = [System.Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
     $patches = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     $wholeFiles = New-Object System.Collections.Generic.List[string]
     $ignoreCase = (Get-FileSystemPathComparison) -eq [StringComparison]::OrdinalIgnoreCase
@@ -850,7 +856,8 @@ function Read-RestorableBackup {
 function Restore-RegistryBackup {
     param(
         [string]$BackupPath,
-        # Older backups of the same target, newest first. Their earliest values win over -BackupPath.
+        # Restore the earliest value recorded in -BackupPath or -OlderBackupPaths (same target, newest first).
+        [switch]$Original,
         [string[]]$OlderBackupPaths = @(),
         [Parameter(Mandatory = $true)]$Manifest,
         [string]$ProfileRoot,
@@ -866,7 +873,7 @@ function Restore-RegistryBackup {
         AllowedPolicyPath = $AllowedPolicyPath; AllowedUserPolicyPath = $AllowedUserPolicyPath; DoApply = $DoApply
     }
     $backup = Read-RestorableBackup -BackupPath $BackupPath @readOptions
-    if ($OlderBackupPaths.Count -gt 0) {
+    if ($Original) {
         $history = @($backup) + @(foreach ($olderPath in $OlderBackupPaths) {
             try { Read-RestorableBackup -BackupPath $olderPath @readOptions }
             catch { throw "Backup '$olderPath' cannot be used to find the original values: $($_.Exception.Message)" }

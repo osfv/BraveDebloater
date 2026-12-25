@@ -177,7 +177,7 @@ On Linux, Doctor scans the policy files in `/etc/brave/policies/managed/` and re
 
 ## Restore
 
-Every applied run that changes something creates a JSON backup in `backups/` unless `-NoBackup` is used for policy-only changes. When every selected setting is already in place, the run says so and writes nothing.
+Every applied run that changes something creates a JSON backup in `backups/` unless `-NoBackup` is used for policy-only changes. When every selected setting is already in place, the run says so and changes no policy, backup, or profile files.
 
 Preview a restore:
 
@@ -191,16 +191,16 @@ Apply a restore:
 .\Invoke-BraveDebloat.ps1 -UndoFromBackup .\backups\BraveDebloater-YYYYMMDD-HHMMSS-fff.json -Apply
 ```
 
-Every apply run ends with the exact restore arguments for its backup, ready to paste into PowerShell, or into `cmd.exe` when you ran `BraveDebloat.exe`. Because `BraveDebloat.exe` can run from either shell, a launcher run whose paths contain `%`, `!`, `$`, or a backtick lists the values instead, for you to quote. They include `-PolicyPath` and `-UserSid` when the run used them, and `-ProfileRoot` with the resolved profile folder whenever the backup holds profile files. Use `-UndoFromBackup Latest` to pick the newest backup in `-BackupDirectory`; the run prints which file it chose, so preview it before adding `-Apply`.
+Every apply run that saves a backup ends with the exact restore arguments for it, ready to paste into PowerShell, or into `cmd.exe` when you ran `BraveDebloat.exe`. Because `BraveDebloat.exe` can run from either shell, a launcher run whose paths contain `%`, `!`, `$`, or a backtick lists the values instead, for you to quote. They include `-PolicyPath` and `-UserSid` when the run used them, and `-ProfileRoot` with the resolved profile folder whenever the backup holds profile files. Use `-UndoFromBackup Latest` to pick the newest backup in `-BackupDirectory`; the run prints which file it chose, so preview it before adding `-Apply`.
 
-`Latest` undoes one run. After several runs, go back to where you started with `Original`:
+`Latest` undoes the most recent run that saved a backup. After several runs, go back to where you started with `Original`:
 
 ```powershell
 .\Invoke-BraveDebloat.ps1 -UndoFromBackup Original
 .\Invoke-BraveDebloat.ps1 -UndoFromBackup Original -Apply
 ```
 
-`Original` reads every backup of one policy target in `-BackupDirectory` and restores the earliest saved value of each policy and profile preference. It picks the target of `-PolicyPath` or `-UserSid` when you pass one, and otherwise the target of the newest backup. It prints how many backups it used and how many it left out. It cannot recover values from pruned backups or `-NoBackup` runs, and it stops if a backup in the folder cannot be read. Whole-file profile copies from v0.9.4 and earlier are left out with a warning; restore those by file name.
+`Original` reads every backup of one policy target in `-BackupDirectory` and restores the earliest saved value of each policy and profile preference. Profile preferences you changed after the last run stay as they are. It picks the target of `-PolicyPath` or `-UserSid` when you pass one, and otherwise the target of the newest backup. It prints how many backups it used and how many it left out. It cannot recover values from pruned backups or `-NoBackup` runs, and it stops if a backup in the folder cannot be read. Whole-file profile copies from v0.9.4 and earlier are left out with a warning; restore those by file name.
 
 Restore validates the backup before it writes. Registry restores are limited to Brave policy keys, the recorded policy kind must match the recorded path (a Linux JSON backup only restores to the Linux managed file or your `-PolicyPath`, a macOS plist backup only to the managed plist or your `-PolicyPath`), and Linux JSON or macOS values are written back with the exact type the backup recorded. Profile file restores are limited to `Preferences` files under the selected `-ProfileRoot`; each backup keeps its own copies under `backups/profile-files/<backup-name>/`, and pruning only deletes copies inside the pruned backup's own folder.
 

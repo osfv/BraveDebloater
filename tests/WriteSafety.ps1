@@ -689,6 +689,13 @@ if ((Get-Variable -Name IsLinux -Scope Global -ErrorAction SilentlyContinue) -an
     & $scriptPath -UndoFromBackup $linkBackup -PolicyPath $realPolicy -Apply *> $null
     if ((Get-JsonFileContent $realPolicy).PSObject.Properties['BraveRewardsDisabled']) { throw 'Undo with a confirmed legacy link destination failed.' }
 
+    # Original must combine that older record of the link with a newer backup of the real file.
+    Set-TextFileContent $realPolicy '{"Other":"keep","BraveRewardsDisabled":true}'
+    & $scriptPath -Platform Linux -OnlyFeature Rewards,Wallet -PolicyPath $policyLink -BackupDirectory $linkBackups -Apply *> $null
+    & $scriptPath -UndoFromBackup Original -PolicyPath $realPolicy -BackupDirectory $linkBackups -Apply *> $null
+    $originalPolicy = Get-JsonFileContent $realPolicy
+    if (@($originalPolicy.PSObject.Properties).Count -ne 1 -or $originalPolicy.Other -cne 'keep') { throw 'Original ignored an older backup that recorded a policy link.' }
+
     & {
         $systemPolicy = '/etc/brave/policies/managed/BraveDebloater.json'
         $systemBackup = Join-Path $TempRoot 'system-link-backup.json'

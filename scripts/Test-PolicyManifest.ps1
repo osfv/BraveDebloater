@@ -285,6 +285,9 @@ foreach ($name in @($expectedAllowedValues.Keys) + @($allowedValues.Keys)) {
     if (-not $allowedValues.ContainsKey($name) -or (@($allowedValues[$name]) -join ',') -cne $expectedAllowedValues[$name]) {
         throw "safety.allowedValues for '$name' must be '$($expectedAllowedValues[$name])'."
     }
+    if ($policies.ContainsKey($name) -and $policies[$name].type -ne 'DWord') {
+        throw "Policy '$name' must be a DWord. Brave ignores a protection level stored as text."
+    }
     if ($policies.ContainsKey($name) -and @($allowedValues[$name]) -notcontains $policies[$name].value) {
         throw "Policy '$name' has unsafe value '$($policies[$name].value)'. Use one of: $(@($allowedValues[$name]) -join ', ')."
     }

@@ -281,7 +281,7 @@ function Invoke-ProfilePreferenceCleanup {
             & $addSkippedRow 'Profile preferences' $file 'Linked profile path.'
             continue
         }
-        if (-not $DoApply) {
+        if (-not $DoApply -and -not $CheckForChanges) {
             Write-DryRun "Would inspect profile file $file."
         }
 
@@ -344,7 +344,7 @@ function Invoke-ProfilePreferenceCleanup {
 
             # Compare JSON scalars without PowerShell's boolean/string coercion.
             if ($current.exists -and (ConvertTo-Json -InputObject $current.value -Compress -Depth 100) -ceq (ConvertTo-Json -InputObject $patch.value -Compress -Depth 100)) {
-                if (-not $DoApply) {
+                if (-not $DoApply -and -not $CheckForChanges) {
                     Write-DryRun "Already set: $path in $file. No change needed."
                 }
                 [void]$fileRows.Add((& $newRow $beforeText 'Already set'))
@@ -412,7 +412,7 @@ function Invoke-ProfilePreferenceCleanup {
                 [void]$UpdatedFiles.Add($file)
             }
         }
-        elseif ($DoApply) {
+        elseif ($DoApply -or $CheckForChanges) {
             Write-Step "No profile preference changes needed in $file."
         }
         if ($null -ne $ReportRows) {

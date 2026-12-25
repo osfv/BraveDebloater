@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `-UndoFromBackup Original` returns every policy and profile preference to its earliest saved value for one policy target. Use it after several runs, such as `Standard` followed by `Extreme`, where `Latest` only undoes the last one.
+- `-UndoFromBackup Original` restores the earliest saved value of each policy and profile preference for one policy target. Profile preferences you changed after the last run stay as they are, and whole-file profile copies from v0.9.4 and earlier are left out. Use it after several runs, such as `Standard` followed by `Extreme`, where `Latest` only undoes the last one.
 - An `-Apply` run that would change nothing no longer writes a backup or rewrites policies. Before, applying twice made `-UndoFromBackup Latest` restore the already debloated state.
 - The tool refuses to write `SafeBrowsingProtectionLevel` and `SafeBrowsingEnabled`, and refuses Shields values that turn protection off. `-Doctor` now warns when a policy turns off Safe Browsing or a Shields default, and stays quiet when a policy keeps it on.
 
