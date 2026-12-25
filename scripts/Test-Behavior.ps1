@@ -176,7 +176,7 @@ try {
             Assert-TextDoesNotContain -Text $macDoctorOutput -Unexpected 'Rerun with -Apply to remove them.' -Context 'macOS machine profile obsolete hint'
         }
         Assert-TextContains -Text $macDoctorOutput -Expected 'IPFSEnabled' -Context "macOS $targetKind -Doctor output"
-        Assert-TextDoesNotContain -Text $macDoctorOutput -Unexpected 'Safety: no protected Brave policy names were detected.' -Context "macOS $targetKind -Doctor output"
+        Assert-TextDoesNotContain -Text $macDoctorOutput -Unexpected 'Safety: no protected Brave policy names or unsafe values were detected.' -Context "macOS $targetKind -Doctor output"
         Assert-TextContains -Text $macDoctorOutput -Expected 'Other names, including pattern-only matches, were not checked.' -Context "macOS $targetKind scan limits"
 
         $failedDoctorOutput = Get-MacOSDoctorOutput -TargetKind $targetKind -ReadFailure
@@ -184,10 +184,10 @@ try {
         Assert-TextContains -Text $failedDoctorOutput -Expected 'Injected policy read failure' -Context "macOS $targetKind read failure"
         Assert-TextContains -Text $failedDoctorOutput -Expected 'Read failed' -Context "macOS $targetKind feature status"
         Assert-TextContains -Text $failedDoctorOutput -Expected 'IPFSEnabled' -Context "macOS $targetKind partial results"
-        Assert-TextDoesNotContain -Text $failedDoctorOutput -Unexpected 'Safety: no protected Brave policy names were detected.' -Context "macOS $targetKind read failure"
+        Assert-TextDoesNotContain -Text $failedDoctorOutput -Unexpected 'Safety: no protected Brave policy names or unsafe values were detected.' -Context "macOS $targetKind read failure"
     }
     $emptyMacDoctorOutput = Get-MacOSDoctorOutput -EmptyDomain
-    Assert-TextContains -Text $emptyMacDoctorOutput -Expected 'Safety: no explicitly blocked names were found among the policies checked.' -Context 'macOS empty policy scan'
+    Assert-TextContains -Text $emptyMacDoctorOutput -Expected 'Safety: no explicitly blocked names or unsafe values were found among the policies checked.' -Context 'macOS empty policy scan'
     Assert-TextContains -Text $emptyMacDoctorOutput -Expected 'Other names, including pattern-only matches, were not checked.' -Context 'macOS empty scan limits'
     Assert-TextContains -Text $emptyMacDoctorOutput -Expected 'Unknown Brave policies: not fully checked.' -Context 'macOS unknown policy coverage'
 

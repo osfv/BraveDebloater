@@ -100,7 +100,8 @@ Replacing overwrites later edits. Undo will save a recovery copy first.
 }
 
 function Get-ProfileRestorePlan {
-    param($ProfileFile, [string]$Source, $Manifest)
+    # -CurrentText carries the result of an earlier plan for the same file instead of reading it again.
+    param($ProfileFile, [string]$Source, $Manifest, $CurrentText = $null)
 
     $target = [string]$ProfileFile.originalPath
     try {
@@ -108,7 +109,7 @@ function Get-ProfileRestorePlan {
         if (-not $originalText.TrimStart().StartsWith('{')) { throw 'Expected a JSON object in the saved copy.' }
         $original = ConvertFrom-JsonText -Json $originalText
         $legacy = $null -eq $ProfileFile.PSObject.Properties['changedPreferences']
-        try { $currentText = Get-Utf8FileContent -Path $target }
+        try { if ($null -eq $CurrentText) { $currentText = Get-Utf8FileContent -Path $target } }
         catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
             if ($legacy) { throw }
             $currentText = $null

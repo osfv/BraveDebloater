@@ -230,8 +230,8 @@ function Show-DoctorReport {
         Write-Step 'Machine-wide policies: none detected.'
     }
 
-    $allPolicyNames = @($reports | ForEach-Object { @($_.Entries) } | ForEach-Object { [string]$_.Name })
-    $safetyFindings = @(Get-PolicySafetyFinding -PolicyNames $allPolicyNames -Manifest $Manifest)
+    $allPolicyEntries = @($reports | ForEach-Object { @($_.Entries) })
+    $safetyFindings = @(Get-PolicySafetyFinding -Entries $allPolicyEntries -Manifest $Manifest)
     if ($unreadableScopes.Count -gt 0) {
         Write-Warning "Safety check incomplete: $($unreadableScopes.ToArray() -join ', ') policies could not be read."
     }
@@ -241,13 +241,13 @@ function Show-DoctorReport {
     }
     if ($safetyFindings.Count -eq 0 -and $unreadableScopes.Count -eq 0) {
         if ($readsPoliciesByName) {
-            Write-Step 'Safety: no explicitly blocked names were found among the policies checked.'
+            Write-Step 'Safety: no explicitly blocked names or unsafe values were found among the policies checked.'
         }
         elseif ($linuxFile) {
-            Write-Step 'Safety: no protected Brave policy names were detected in the selected file.'
+            Write-Step 'Safety: no protected Brave policy names or unsafe values were detected in the selected file.'
         }
         else {
-            Write-Step 'Safety: no protected Brave policy names were detected.'
+            Write-Step 'Safety: no protected Brave policy names or unsafe values were detected.'
         }
     }
     elseif ($safetyFindings.Count -gt 0) {

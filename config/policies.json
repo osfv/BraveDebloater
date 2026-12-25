@@ -40,6 +40,8 @@
   "safety": {
     "blockedPolicyNames": [
       "BraveShieldsDisabledForUrls",
+      "SafeBrowsingProtectionLevel",
+      "SafeBrowsingEnabled",
       "SafeBrowsingAllowlistDomains",
       "SSLErrorOverrideAllowed",
       "SSLErrorOverrideAllowedForOrigins",
@@ -52,7 +54,15 @@
       ".*ShieldsDisabled.*",
       ".*SafeBrowsing.*Allowlist.*",
       ".*Update.*Disabled.*"
-    ]
+    ],
+    "allowedValues": {
+      "SafeBrowsingProtectionLevel": [1, 2],
+      "SafeBrowsingEnabled": [1],
+      "DefaultBraveAdblockSetting": [2],
+      "DefaultBraveFingerprintingV2Setting": [3],
+      "DefaultBraveHttpsUpgradeSetting": [2, 3],
+      "DefaultBraveReferrersSetting": [2]
+    }
   },
   "presets": {
     "Standard": [
