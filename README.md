@@ -74,7 +74,7 @@ sudo pwsh ./Invoke-BraveDebloat.ps1 -UndoFromBackup Latest -Apply
 
 <br>
 
-You need [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-macos). On a Mac, `-Apply` can only set a few of the privacy options. Rewards, Wallet, and everything else in `Standard` need a profile, so export one:
+You need [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-macos). On a Mac, `-Apply` can only set a few options, such as search suggestions and translation. Rewards, Wallet, and everything else in `Standard` need a profile, so export one:
 
 ```powershell
 ./Invoke-BraveDebloat.ps1 -Preset Standard -ExportPolicyPath ./brave.mobileconfig
