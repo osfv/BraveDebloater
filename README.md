@@ -70,11 +70,11 @@ sudo pwsh ./Invoke-BraveDebloat.ps1 -UndoFromBackup Latest -Apply
 </details>
 
 <details>
-<summary><b>macOS: most features need a configuration profile</b></summary>
+<summary><b>macOS: use a configuration profile for the full cleanup</b></summary>
 
 <br>
 
-You need [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-macos). Export a profile:
+You need [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-macos). On a Mac, `-Apply` can only set a few of the privacy options. Rewards, Wallet, and everything else in `Standard` need a profile, so export one:
 
 ```powershell
 ./Invoke-BraveDebloat.ps1 -Preset Standard -ExportPolicyPath ./brave.mobileconfig
@@ -96,6 +96,8 @@ With [Scoop](https://scoop.sh) on Windows:
 ```powershell
 scoop install https://raw.githubusercontent.com/osfv/BraveDebloater/main/packaging/scoop/bravedebloater.json
 ```
+
+Scoop adds a `bravedebloat` command that works from any folder. Use it in place of `.\Invoke-BraveDebloat.ps1`, for example `bravedebloat -Apply`.
 
 Or download the zip from the [latest release](https://github.com/osfv/BraveDebloater/releases/latest). The [install guide](docs/install.md) covers updates, custom folders, and how to verify a download.
 
