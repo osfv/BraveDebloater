@@ -14,7 +14,7 @@
     "test": "node --experimental-strip-types --test tests/site.test.ts"
   },
   "dependencies": {
-    "@fontsource-variable/geist": "5.3.1",
+    "@fontsource-variable/geist": "6.0.1",
     "@fontsource-variable/geist-mono": "5.3.1",
     "@phosphor-icons/react": "2.1.10",
     "motion": "15.0.3",
